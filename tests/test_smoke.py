@@ -42,13 +42,19 @@ class PttController:
 class TestWhistleFlowSmoke(unittest.TestCase):
 
     def test_layered_surface_structure(self):
-        """Verify image processing pipeline handles Pillow RGBA composites."""
-        from PIL import Image, ImageDraw, ImageFilter
+        """Verify image processing pipeline handles Pillow RGBA composites and premultiplied BGRA conversion."""
+        from PIL import Image, ImageDraw
+        from whisper_flow import rgba_to_bgra_premul
         W, H = 250, 106
         img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
         d.rounded_rectangle((30, 30, 220, 76), radius=23, fill=(24, 24, 27, 248), outline=(255, 255, 255, 200))
         self.assertEqual(img.size, (W, H))
+        bgra = rgba_to_bgra_premul(img)
+        self.assertEqual(bgra.shape, (H, W, 4))
+        self.assertEqual(bgra.dtype, np.uint8)
+        # Transparent corner stays 0
+        self.assertEqual(tuple(bgra[0, 0]), (0, 0, 0, 0))
 
     def test_ptt_hold_release(self):
         """Hold > 300ms triggers push-to-talk (stops on release)."""

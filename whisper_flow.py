@@ -31,8 +31,21 @@ try:
 except ImportError:
     keyboard = None
 
+def rgba_to_bgra_premul(img: Image.Image) -> np.ndarray:
+    """Converts an RGBA PIL Image to a premultiplied BGRA uint8 array for Win32 GDI / Linux Cairo."""
+    arr = np.asarray(img, dtype=np.uint8)
+    a = arr[..., 3:4].astype(np.uint16)
+    rgb_pre = (arr[..., :3].astype(np.uint16) * a + 127) // 255
+    out = np.empty(arr.shape, dtype=np.uint8)
+    out[..., 0] = rgb_pre[..., 2]
+    out[..., 1] = rgb_pre[..., 1]
+    out[..., 2] = rgb_pre[..., 0]
+    out[..., 3] = arr[..., 3]
+    return out
+
+
 # ---------------------------------------------------------------------------
-# Windows plumbing (DPI awareness + per-pixel-alpha layered window)
+# Windows & Linux window plumbing (per-pixel-alpha layered window)
 # ---------------------------------------------------------------------------
 if IS_WIN:
     import tkinter as tk
@@ -126,18 +139,150 @@ if IS_WIN:
             self.src = wintypes.POINT(0, 0)
 
         def update(self, img, x, y):
-            arr = np.asarray(img, dtype=np.uint8)
-            a = arr[..., 3:4].astype(np.uint16)
-            rgb = (arr[..., :3].astype(np.uint16) * a + 127) // 255  # premultiply
-            out = np.empty((self.h, self.w, 4), dtype=np.uint8)
-            out[..., 0] = rgb[..., 2]
-            out[..., 1] = rgb[..., 1]
-            out[..., 2] = rgb[..., 0]
-            out[..., 3] = arr[..., 3]
+            out = rgba_to_bgra_premul(img)
             ctypes.memmove(self.bits, out.ctypes.data, out.nbytes)
             pt = wintypes.POINT(int(x), int(y))
             user32.UpdateLayeredWindow(self.hwnd, self.hdc_screen, ctypes.byref(pt), ctypes.byref(self.size),
                                        self.hdc_mem, ctypes.byref(self.src), 0, ctypes.byref(self.blend), 2)
+else:
+    import shutil
+
+    class GtkPillBackend:
+        """Linux GTK3 + Cairo per-pixel-alpha floating overlay matching Win32 LayeredSurface."""
+
+        def __init__(self, w, h, x, y):
+            os.environ.setdefault("GDK_BACKEND", "x11" if os.environ.get("DISPLAY") else "wayland")
+            import cairo
+            import gi
+            gi.require_version("Gtk", "3.0")
+            gi.require_version("Gdk", "3.0")
+            from gi.repository import Gtk, Gdk, GLib
+
+            self._cairo = cairo
+            self._Gtk, self._Gdk, self._GLib = Gtk, Gdk, GLib
+            self.w, self.h = w, h
+            self._pos = (x, y)
+            self._cbs = {}
+            self._surf = None
+            self._buf = None
+
+            if shutil.which("hyprctl"):
+                rules = "; ".join(
+                    f"keyword windowrulev2 {r},title:^(Wispr Flow)$"
+                    for r in ("float", "pin", "nofocus", "noborder", "noshadow", f"move {int(x)} {int(y)}")
+                )
+                subprocess.run(["hyprctl", "--batch", rules], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            self.win = Gtk.Window(type=Gtk.WindowType.POPUP)
+            self.win.set_title("Wispr Flow")
+            self.win.set_decorated(False)
+            self.win.set_app_paintable(True)
+            self.win.set_keep_above(True)
+            self.win.set_accept_focus(False)
+            self.win.set_focus_on_map(False)
+            self.win.set_skip_taskbar_hint(True)
+            self.win.set_skip_pager_hint(True)
+            self.win.set_default_size(w, h)
+            self.win.set_size_request(w, h)
+
+            screen = self.win.get_screen()
+            visual = screen.get_rgba_visual()
+            if visual:
+                self.win.set_visual(visual)
+
+            self.win.add_events(
+                Gdk.EventMask.BUTTON_PRESS_MASK
+                | Gdk.EventMask.BUTTON_RELEASE_MASK
+                | Gdk.EventMask.BUTTON1_MOTION_MASK
+            )
+            self.win.connect("draw", self._on_draw)
+            self.win.connect("button-press-event", self._on_btn_press)
+            self.win.connect("button-release-event", self._on_btn_release)
+            self.win.connect("motion-notify-event", self._on_motion)
+
+            self.win.show_all()
+            self.win.move(int(x), int(y))
+            # Click-through transparent padding around the pill body
+            try:
+                rect = cairo.RectangleInt(PAD, PAD, w - PAD * 2, h - PAD * 2)
+                self.win.input_shape_combine_region(cairo.Region(rect))
+            except Exception:
+                pass
+
+        @staticmethod
+        def screen_size():
+            os.environ.setdefault("GDK_BACKEND", "x11" if os.environ.get("DISPLAY") else "wayland")
+            import gi
+            gi.require_version("Gdk", "3.0")
+            from gi.repository import Gdk
+            disp = Gdk.Display.get_default()
+            if disp and disp.get_n_monitors() > 0:
+                geo = disp.get_monitor(0).get_geometry()
+                return geo.width, geo.height
+            s = Gdk.Screen.get_default()
+            return (s.get_width(), s.get_height()) if s else (1920, 1080)
+
+        def _on_draw(self, _widget, cr):
+            cr.set_operator(self._cairo.OPERATOR_SOURCE)
+            cr.set_source_rgba(0, 0, 0, 0)
+            cr.paint()
+            if self._surf is not None:
+                cr.set_operator(self._cairo.OPERATOR_OVER)
+                cr.set_source_surface(self._surf, 0, 0)
+                cr.paint()
+            return False
+
+        def _ev(self, e):
+            return type("Ev", (), {"x_root": int(e.x_root), "y_root": int(e.y_root)})()
+
+        def _on_btn_press(self, _w, e):
+            if e.button == 1 and "<Button-1>" in self._cbs:
+                self._cbs["<Button-1>"](self._ev(e))
+            elif e.button == 3 and "<Button-3>" in self._cbs:
+                self._cbs["<Button-3>"](self._ev(e))
+            return True
+
+        def _on_btn_release(self, _w, e):
+            if e.button == 1 and "<ButtonRelease-1>" in self._cbs:
+                self._cbs["<ButtonRelease-1>"](self._ev(e))
+            return True
+
+        def _on_motion(self, _w, e):
+            if "<B1-Motion>" in self._cbs:
+                self._cbs["<B1-Motion>"](self._ev(e))
+            return True
+
+        def bind(self, seq, fn):
+            self._cbs[seq] = fn
+
+        def after(self, ms, fn):
+            self._GLib.timeout_add(ms, lambda: (fn(), False)[1])
+
+        def winfo_pointerxy(self):
+            try:
+                disp = self._Gdk.Display.get_default()
+                _, px, py = disp.get_default_seat().get_pointer().get_position()
+                return int(px), int(py)
+            except Exception:
+                return -1000, -1000
+
+        def update(self, img, x, y):
+            if (int(x), int(y)) != self._pos:
+                self._pos = (int(x), int(y))
+                self.win.move(int(x), int(y))
+            self._buf = rgba_to_bgra_premul(img)
+            self._surf = self._cairo.ImageSurface.create_for_data(
+                memoryview(self._buf), self._cairo.FORMAT_ARGB32, self.w, self.h, self.w * 4
+            )
+            self.win.queue_draw()
+
+        def destroy(self):
+            self.win.destroy()
+            self._Gtk.main_quit()
+
+        def mainloop(self):
+            self._Gtk.main()
+
 
 
 
@@ -349,25 +494,32 @@ def rgb(c):
 
 class WisprPillApp:
     def __init__(self):
-        self.root = tk.Tk()
-        self.root.title("Wispr Flow")
+        if IS_WIN:
+            self.root = tk.Tk()
+            self.root.title("Wispr Flow")
 
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-        self.x = (sw - WIN_W) // 2
-        self.y = sh - WIN_H - 70
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            self.x = (sw - WIN_W) // 2
+            self.y = sh - WIN_H - 70
 
-        self.root.geometry(f"{WIN_W}x{WIN_H}+{self.x}+{self.y}")
-        self.root.overrideredirect(True)
-        self.root.attributes("-topmost", True)
-        self.root.update()
+            self.root.geometry(f"{WIN_W}x{WIN_H}+{self.x}+{self.y}")
+            self.root.overrideredirect(True)
+            self.root.attributes("-topmost", True)
+            self.root.update()
 
-        # Turn the Tk window into a click-through-where-transparent, never-steals-focus layered window
-        self.hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
-        ex = user32.GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE)
-        ex |= WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST
-        user32.SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex)
-        self.surface = LayeredSurface(self.hwnd, WIN_W, WIN_H)
+            # Turn the Tk window into a click-through-where-transparent, never-steals-focus layered window
+            self.hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            ex = user32.GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE)
+            ex |= WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST
+            user32.SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex)
+            self.surface = LayeredSurface(self.hwnd, WIN_W, WIN_H)
+        else:
+            sw, sh = GtkPillBackend.screen_size()
+            self.x = (sw - WIN_W) // 2
+            self.y = sh - WIN_H - 70
+            self.hwnd = 0
+            self.root = self.surface = GtkPillBackend(WIN_W, WIN_H, self.x, self.y)
 
         # Audio / app state
         self.is_transcribing = False
@@ -402,7 +554,8 @@ class WisprPillApp:
         self.setup_controls()
         threading.Thread(target=self.warmup, daemon=True).start()
 
-        self.track_focus()
+        if IS_WIN:
+            self.track_focus()
         self.tick()
 
     # ------------------------------------------------------------------ input
@@ -416,26 +569,28 @@ class WisprPillApp:
         # When space is pressed while ctrl is down:
         self.space_down = False
 
-        def on_key_event(e):
-            if e.name == "space":
-                if e.event_type == "down":
-                    if keyboard.is_pressed("ctrl") and not self.space_down:
-                        self.space_down = True
-                        self.ptt.on_press()
-                elif e.event_type == "up":
-                    if self.space_down:
-                        self.space_down = False
-                        self.ptt.on_release()
-            elif self.space_down and e.event_type == "up" and ("ctrl" in e.name or "control" in e.name):
-                # Also trigger release if Ctrl is released before Space during PTT
-                self.space_down = False
-                self.ptt.on_release()
+        if keyboard is not None:
+            def on_key_event(e):
+                if e.name == "space":
+                    if e.event_type == "down":
+                        if keyboard.is_pressed("ctrl") and not self.space_down:
+                            self.space_down = True
+                            self.ptt.on_press()
+                    elif e.event_type == "up":
+                        if self.space_down:
+                            self.space_down = False
+                            self.ptt.on_release()
+                elif self.space_down and e.event_type == "up" and ("ctrl" in e.name or "control" in e.name):
+                    # Also trigger release if Ctrl is released before Space during PTT
+                    self.space_down = False
+                    self.ptt.on_release()
 
-        keyboard.hook(on_key_event)
-
-        # Fallback hotkeys
-        keyboard.add_hotkey("f8", self.ptt.toggle, suppress=False)
-        keyboard.add_hotkey("esc", self.cancel, suppress=False)
+            try:
+                keyboard.hook(on_key_event)
+                keyboard.add_hotkey("f8", self.ptt.toggle, suppress=False)
+                keyboard.add_hotkey("esc", self.cancel, suppress=False)
+            except Exception as e:
+                logger.warning(f"Direct keyboard hook unavailable ({e}); using desktop/IPC binds.")
 
     def on_press(self, e):
         self.press_xy = (e.x_root, e.y_root)
