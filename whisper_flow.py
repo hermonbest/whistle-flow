@@ -674,15 +674,24 @@ class WisprPillApp:
             if shutil.which("hyprctl"):
                 py = sys.executable
                 script = Path(__file__).resolve()
-                binds = "; ".join([
-                    "keyword unbind CTRL, SPACE",
-                    f"keyword bind CTRL, SPACE, exec, \"{py}\" \"{script}\" --press",
-                    f"keyword bindr CTRL, SPACE, exec, \"{py}\" \"{script}\" --release",
-                    f"keyword bind , F8, exec, \"{py}\" \"{script}\" --toggle",
-                    f"keyword bindn , Escape, exec, \"{py}\" \"{script}\" --cancel",
-                ])
-                subprocess.run(["hyprctl", "--batch", binds], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                logger.info("Registered Hyprland hotkeys (Ctrl+Space PTT/Tap-to-Lock, F8, Esc).")
+                lua_cmd = (
+                    'hl.unbind("CTRL + SPACE"); '
+                    f'o.bind("CTRL + SPACE", "Whistle Flow (push-to-talk)", "{py} {script} --press"); '
+                    f'o.bind("CTRL + SPACE", "Whistle Flow stop (push-to-talk)", "{py} {script} --release", {{ release = true }}); '
+                    'hl.unbind("F8"); '
+                    f'o.bind("F8", "Whistle Flow toggle", "{py} {script} --toggle")'
+                )
+                res = subprocess.run(["hyprctl", "eval", lua_cmd], capture_output=True, text=True)
+                if res.returncode != 0 or "ok" not in (res.stdout or "").lower():
+                    binds = "; ".join([
+                        "keyword unbind CTRL, SPACE",
+                        f"keyword bind CTRL, SPACE, exec, \"{py}\" \"{script}\" --press",
+                        f"keyword bindr CTRL, SPACE, exec, \"{py}\" \"{script}\" --release",
+                        f"keyword bind , F8, exec, \"{py}\" \"{script}\" --toggle",
+                        f"keyword bindn , Escape, exec, \"{py}\" \"{script}\" --cancel",
+                    ])
+                    subprocess.run(["hyprctl", "--batch", binds], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                logger.info("Registered Hyprland hotkeys (Ctrl+Space PTT/Tap-to-Lock, F8).")
 
     def _start_ipc_listener(self, sock_path: Path = SOCK_PATH):
         try:
