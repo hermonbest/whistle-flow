@@ -85,7 +85,10 @@ class TestWhistleFlowSmoke(unittest.TestCase):
     def test_faster_whisper_int8_transcription(self):
         """Verify faster-whisper INT8 model loads and transcribes silence in < 200ms."""
         from faster_whisper import WhisperModel
-        model = WhisperModel("tiny.en", device="cpu", compute_type="int8", local_files_only=True)
+        try:
+            model = WhisperModel("tiny.en", device="cpu", compute_type="int8", local_files_only=True)
+        except Exception:
+            model = WhisperModel("tiny.en", device="cpu", compute_type="int8")
         silence = np.zeros(16000, dtype=np.float32)
         segments, _ = model.transcribe(silence, language="en", beam_size=1)
         res_list = list(segments)

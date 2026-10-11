@@ -7,8 +7,9 @@ import logging
 import threading
 import subprocess
 import ctypes
-from ctypes import wintypes
 from pathlib import Path
+
+IS_WIN = sys.platform == "win32"
 
 LOG_FILE = Path(__file__).resolve().parent / "whisper_flow.log"
 logging.basicConfig(
@@ -22,114 +23,122 @@ logger.info("Whistle Flow engine initialized.")
 
 import numpy as np
 import sounddevice as sd
-import tkinter as tk
-import keyboard
 from PIL import Image, ImageDraw, ImageFilter
 from faster_whisper import WhisperModel
+
+try:
+    import keyboard
+except ImportError:
+    keyboard = None
 
 # ---------------------------------------------------------------------------
 # Windows plumbing (DPI awareness + per-pixel-alpha layered window)
 # ---------------------------------------------------------------------------
-try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)  # crisp on high-DPI screens
-except Exception:
+if IS_WIN:
+    import tkinter as tk
+    from ctypes import wintypes
+
     try:
-        ctypes.windll.user32.SetProcessDPIAware()
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # crisp on high-DPI screens
     except Exception:
-        pass
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
 
-user32 = ctypes.windll.user32
-gdi32 = ctypes.windll.gdi32
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
 
-user32.GetDC.argtypes = [ctypes.c_void_p]
-user32.GetDC.restype = ctypes.c_void_p
-user32.GetParent.argtypes = [ctypes.c_void_p]
-user32.GetParent.restype = ctypes.c_void_p
-user32.GetForegroundWindow.restype = ctypes.c_void_p
-user32.IsWindow.argtypes = [ctypes.c_void_p]
-user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
-user32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
-user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
-user32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
-user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
-user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-                                ctypes.c_int, ctypes.c_int, ctypes.c_uint]
-gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
-gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
-gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-gdi32.SelectObject.restype = ctypes.c_void_p
-
-
-class BITMAPINFOHEADER(ctypes.Structure):
-    _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
-                ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD),
-                ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD),
-                ("biXPelsPerMeter", wintypes.LONG), ("biYPelsPerMeter", wintypes.LONG),
-                ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+    user32.GetDC.argtypes = [ctypes.c_void_p]
+    user32.GetDC.restype = ctypes.c_void_p
+    user32.GetParent.argtypes = [ctypes.c_void_p]
+    user32.GetParent.restype = ctypes.c_void_p
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
+    user32.IsWindow.argtypes = [ctypes.c_void_p]
+    user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    user32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+    user32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+    user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+    user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+    gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+    gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+    gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    gdi32.SelectObject.restype = ctypes.c_void_p
 
 
-class BITMAPINFO(ctypes.Structure):
-    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                    ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD),
+                    ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD),
+                    ("biXPelsPerMeter", wintypes.LONG), ("biYPelsPerMeter", wintypes.LONG),
+                    ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
 
 
-class BLENDFUNCTION(ctypes.Structure):
-    _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte),
-                ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_ubyte)]
+    class BITMAPINFO(ctypes.Structure):
+        _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
 
 
-gdi32.CreateDIBSection.argtypes = [ctypes.c_void_p, ctypes.POINTER(BITMAPINFO), ctypes.c_uint,
-                                   ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, wintypes.DWORD]
-gdi32.CreateDIBSection.restype = ctypes.c_void_p
-user32.UpdateLayeredWindow.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wintypes.POINT),
-                                       ctypes.POINTER(wintypes.SIZE), ctypes.c_void_p,
-                                       ctypes.POINTER(wintypes.POINT), wintypes.DWORD,
-                                       ctypes.POINTER(BLENDFUNCTION), wintypes.DWORD]
-user32.UpdateLayeredWindow.restype = wintypes.BOOL
-
-GWL_EXSTYLE = -20
-WS_EX_TOPMOST = 0x00000008
-WS_EX_TOOLWINDOW = 0x00000080
-WS_EX_LAYERED = 0x00080000
-WS_EX_NOACTIVATE = 0x08000000
-HWND_TOPMOST = -1
-SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
+    class BLENDFUNCTION(ctypes.Structure):
+        _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte),
+                    ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_ubyte)]
 
 
-class LayeredSurface:
-    """Pushes RGBA PIL images to a window with true per-pixel alpha (smooth edges, soft shadow)."""
+    gdi32.CreateDIBSection.argtypes = [ctypes.c_void_p, ctypes.POINTER(BITMAPINFO), ctypes.c_uint,
+                                       ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, wintypes.DWORD]
+    gdi32.CreateDIBSection.restype = ctypes.c_void_p
+    user32.UpdateLayeredWindow.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wintypes.POINT),
+                                           ctypes.POINTER(wintypes.SIZE), ctypes.c_void_p,
+                                           ctypes.POINTER(wintypes.POINT), wintypes.DWORD,
+                                           ctypes.POINTER(BLENDFUNCTION), wintypes.DWORD]
+    user32.UpdateLayeredWindow.restype = wintypes.BOOL
 
-    def __init__(self, hwnd, w, h):
-        self.hwnd, self.w, self.h = hwnd, w, h
-        self.hdc_screen = user32.GetDC(None)
-        self.hdc_mem = gdi32.CreateCompatibleDC(self.hdc_screen)
-        bmi = BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = w
-        bmi.bmiHeader.biHeight = -h  # top-down
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        bmi.bmiHeader.biCompression = 0
-        self.bits = ctypes.c_void_p()
-        self.hbmp = gdi32.CreateDIBSection(self.hdc_screen, ctypes.byref(bmi), 0,
-                                           ctypes.byref(self.bits), None, 0)
-        gdi32.SelectObject(self.hdc_mem, self.hbmp)
-        self.blend = BLENDFUNCTION(0, 0, 255, 1)  # AC_SRC_OVER + AC_SRC_ALPHA
-        self.size = wintypes.SIZE(w, h)
-        self.src = wintypes.POINT(0, 0)
+    GWL_EXSTYLE = -20
+    WS_EX_TOPMOST = 0x00000008
+    WS_EX_TOOLWINDOW = 0x00000080
+    WS_EX_LAYERED = 0x00080000
+    WS_EX_NOACTIVATE = 0x08000000
+    HWND_TOPMOST = -1
+    SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
 
-    def update(self, img, x, y):
-        arr = np.asarray(img, dtype=np.uint8)
-        a = arr[..., 3:4].astype(np.uint16)
-        rgb = (arr[..., :3].astype(np.uint16) * a + 127) // 255  # premultiply
-        out = np.empty((self.h, self.w, 4), dtype=np.uint8)
-        out[..., 0] = rgb[..., 2]
-        out[..., 1] = rgb[..., 1]
-        out[..., 2] = rgb[..., 0]
-        out[..., 3] = arr[..., 3]
-        ctypes.memmove(self.bits, out.ctypes.data, out.nbytes)
-        pt = wintypes.POINT(int(x), int(y))
-        user32.UpdateLayeredWindow(self.hwnd, self.hdc_screen, ctypes.byref(pt), ctypes.byref(self.size),
-                                   self.hdc_mem, ctypes.byref(self.src), 0, ctypes.byref(self.blend), 2)
+
+    class LayeredSurface:
+        """Pushes RGBA PIL images to a window with true per-pixel alpha (smooth edges, soft shadow)."""
+
+        def __init__(self, hwnd, w, h):
+            self.hwnd, self.w, self.h = hwnd, w, h
+            self.hdc_screen = user32.GetDC(None)
+            self.hdc_mem = gdi32.CreateCompatibleDC(self.hdc_screen)
+            bmi = BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = w
+            bmi.bmiHeader.biHeight = -h  # top-down
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = 0
+            self.bits = ctypes.c_void_p()
+            self.hbmp = gdi32.CreateDIBSection(self.hdc_screen, ctypes.byref(bmi), 0,
+                                               ctypes.byref(self.bits), None, 0)
+            gdi32.SelectObject(self.hdc_mem, self.hbmp)
+            self.blend = BLENDFUNCTION(0, 0, 255, 1)  # AC_SRC_OVER + AC_SRC_ALPHA
+            self.size = wintypes.SIZE(w, h)
+            self.src = wintypes.POINT(0, 0)
+
+        def update(self, img, x, y):
+            arr = np.asarray(img, dtype=np.uint8)
+            a = arr[..., 3:4].astype(np.uint16)
+            rgb = (arr[..., :3].astype(np.uint16) * a + 127) // 255  # premultiply
+            out = np.empty((self.h, self.w, 4), dtype=np.uint8)
+            out[..., 0] = rgb[..., 2]
+            out[..., 1] = rgb[..., 1]
+            out[..., 2] = rgb[..., 0]
+            out[..., 3] = arr[..., 3]
+            ctypes.memmove(self.bits, out.ctypes.data, out.nbytes)
+            pt = wintypes.POINT(int(x), int(y))
+            user32.UpdateLayeredWindow(self.hwnd, self.hdc_screen, ctypes.byref(pt), ctypes.byref(self.size),
+                                       self.hdc_mem, ctypes.byref(self.src), 0, ctypes.byref(self.blend), 2)
+
 
 
 # ---------------------------------------------------------------------------
