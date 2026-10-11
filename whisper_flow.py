@@ -26,7 +26,7 @@ def send_ipc_command(cmd: str, sock_path: Path = SOCK_PATH) -> bool:
         return False
 
 
-if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] in ("--press", "--release", "--toggle", "--cancel"):
+if not IS_WIN and __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] in ("--press", "--release", "--toggle", "--cancel"):
     send_ipc_command(sys.argv[1].lstrip("-"))
     sys.exit(0)
 
@@ -920,7 +920,7 @@ class WisprPillApp:
 
         # Hover & fast-drag tracking (pointer inside the idle pill)
         px, py = self.root.winfo_pointerxy()
-        if self.dragging and px >= 0 and py >= 0:
+        if not IS_WIN and self.dragging and px >= 0 and py >= 0:
             self.on_drag(type("Ev", (), {"x_root": px, "y_root": py})())
         cxs, cys = self.x + WIN_W / 2, self.y + WIN_H / 2
         inside = abs(px - cxs) < (IDLE_W / 2 + 10) and abs(py - cys) < (IDLE_H / 2 + 8) and not active
