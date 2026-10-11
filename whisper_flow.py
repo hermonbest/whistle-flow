@@ -167,81 +167,100 @@ else:
     import shutil
 
     class GtkPillBackend:
-        """Linux GTK3 + Cairo per-pixel-alpha floating overlay matching Win32 LayeredSurface."""
+        """Linux Wayland Layer-Shell (OVERLAY) + Cairo per-pixel-alpha surface matching Win32 LayeredSurface."""
+
+        _inited = False
+
+        @classmethod
+        def _ensure_init(cls):
+            if not cls._inited:
+                ctypes.CDLL("libgtk4-layer-shell.so.0")
+                import gi
+                gi.require_version("Gtk", "4.0")
+                gi.require_version("Gdk", "4.0")
+                gi.require_version("Gtk4LayerShell", "1.0")
+                from gi.repository import Gtk
+                Gtk.init()
+                cls._inited = True
 
         def __init__(self, w, h, x, y):
-            os.environ.setdefault("GDK_BACKEND", "x11" if os.environ.get("DISPLAY") else "wayland")
+            self._ensure_init()
             import cairo
-            import gi
-            gi.require_version("Gtk", "3.0")
-            gi.require_version("Gdk", "3.0")
-            from gi.repository import Gtk, Gdk, GLib
+            from gi.repository import Gtk, Gdk, GLib, Gtk4LayerShell
 
             self._cairo = cairo
-            self._Gtk, self._Gdk, self._GLib = Gtk, Gdk, GLib
+            self._Gtk, self._Gdk, self._GLib, self._LS = Gtk, Gdk, GLib, Gtk4LayerShell
             self.w, self.h = w, h
-            self._pos = (x, y)
+            self._pos = (int(x), int(y))
+            self._ptr = (-1000, -1000)
+            self._btn1 = False
             self._cbs = {}
             self._surf = None
             self._buf = None
+            self._loop = GLib.MainLoop()
 
-            if shutil.which("hyprctl"):
-                rules = "; ".join(
-                    f"keyword windowrulev2 {r},title:^(Wispr Flow)$"
-                    for r in ("float", "pin", "nofocus", "noborder", "noshadow", f"move {int(x)} {int(y)}")
-                )
-                subprocess.run(["hyprctl", "--batch", rules], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-            self.win = Gtk.Window(type=Gtk.WindowType.POPUP)
-            self.win.set_title("Wispr Flow")
-            self.win.set_decorated(False)
-            self.win.set_app_paintable(True)
-            self.win.set_keep_above(True)
-            self.win.set_accept_focus(False)
-            self.win.set_focus_on_map(False)
-            self.win.set_skip_taskbar_hint(True)
-            self.win.set_skip_pager_hint(True)
-            self.win.set_default_size(w, h)
-            self.win.set_size_request(w, h)
-
-            screen = self.win.get_screen()
-            visual = screen.get_rgba_visual()
-            if visual:
-                self.win.set_visual(visual)
-
-            self.win.add_events(
-                Gdk.EventMask.BUTTON_PRESS_MASK
-                | Gdk.EventMask.BUTTON_RELEASE_MASK
-                | Gdk.EventMask.BUTTON1_MOTION_MASK
+            css = Gtk.CssProvider()
+            css.load_from_data(b"window, drawingarea { background: transparent; border: none; box-shadow: none; }")
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
             )
-            self.win.connect("draw", self._on_draw)
-            self.win.connect("button-press-event", self._on_btn_press)
-            self.win.connect("button-release-event", self._on_btn_release)
-            self.win.connect("motion-notify-event", self._on_motion)
 
-            self.win.show_all()
-            self.win.move(int(x), int(y))
-            # Click-through transparent padding around the pill body
+            self.win = Gtk.Window()
+            Gtk4LayerShell.init_for_window(self.win)
+            Gtk4LayerShell.set_namespace(self.win, "whistle-flow")
+            Gtk4LayerShell.set_layer(self.win, Gtk4LayerShell.Layer.OVERLAY)
+            Gtk4LayerShell.set_keyboard_mode(self.win, Gtk4LayerShell.KeyboardMode.NONE)
+            Gtk4LayerShell.set_exclusive_zone(self.win, -1)
+            Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.TOP, True)
+            Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.LEFT, True)
+            Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.LEFT, int(x))
+            Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.TOP, int(y))
+
+            self.area = Gtk.DrawingArea()
+            self.area.set_content_width(w)
+            self.area.set_content_height(h)
+            self.area.set_draw_func(self._on_draw)
+            self.win.set_child(self.area)
+
+            click1 = Gtk.GestureClick(button=1)
+            click1.connect("pressed", self._on_b1_press)
+            click1.connect("released", self._on_b1_release)
+            self.area.add_controller(click1)
+
+            click3 = Gtk.GestureClick(button=3)
+            click3.connect("pressed", self._on_b3_press)
+            self.area.add_controller(click3)
+
+            motion = Gtk.EventControllerMotion()
+            motion.connect("enter", self._on_motion)
+            motion.connect("motion", self._on_motion)
+            motion.connect("leave", self._on_leave)
+            self.area.add_controller(motion)
+
+            self.win.present()
+            self._apply_input_region()
+
+        def _apply_input_region(self):
             try:
-                rect = cairo.RectangleInt(PAD, PAD, w - PAD * 2, h - PAD * 2)
-                self.win.input_shape_combine_region(cairo.Region(rect))
+                surf = self.win.get_surface()
+                if surf:
+                    rect = self._cairo.RectangleInt(PAD, PAD, self.w - PAD * 2, self.h - PAD * 2)
+                    surf.set_input_region(self._cairo.Region(rect))
             except Exception:
                 pass
 
-        @staticmethod
-        def screen_size():
-            os.environ.setdefault("GDK_BACKEND", "x11" if os.environ.get("DISPLAY") else "wayland")
-            import gi
-            gi.require_version("Gdk", "3.0")
+        @classmethod
+        def screen_size(cls):
+            cls._ensure_init()
             from gi.repository import Gdk
             disp = Gdk.Display.get_default()
-            if disp and disp.get_n_monitors() > 0:
-                geo = disp.get_monitor(0).get_geometry()
+            mons = disp.get_monitors() if disp else None
+            if mons and mons.get_n_items() > 0:
+                geo = mons.get_item(0).get_geometry()
                 return geo.width, geo.height
-            s = Gdk.Screen.get_default()
-            return (s.get_width(), s.get_height()) if s else (1920, 1080)
+            return 1920, 1080
 
-        def _on_draw(self, _widget, cr):
+        def _on_draw(self, _area, cr, _w, _h):
             cr.set_operator(self._cairo.OPERATOR_SOURCE)
             cr.set_source_rgba(0, 0, 0, 0)
             cr.paint()
@@ -249,27 +268,35 @@ else:
                 cr.set_operator(self._cairo.OPERATOR_OVER)
                 cr.set_source_surface(self._surf, 0, 0)
                 cr.paint()
-            return False
 
-        def _ev(self, e):
-            return type("Ev", (), {"x_root": int(e.x_root), "y_root": int(e.y_root)})()
+        def _ev(self, wx, wy):
+            rx = int(self._pos[0] + wx)
+            ry = int(self._pos[1] + wy)
+            self._ptr = (rx, ry)
+            return type("Ev", (), {"x_root": rx, "y_root": ry})()
 
-        def _on_btn_press(self, _w, e):
-            if e.button == 1 and "<Button-1>" in self._cbs:
-                self._cbs["<Button-1>"](self._ev(e))
-            elif e.button == 3 and "<Button-3>" in self._cbs:
-                self._cbs["<Button-3>"](self._ev(e))
-            return True
+        def _on_b1_press(self, _g, _n, wx, wy):
+            self._btn1 = True
+            if "<Button-1>" in self._cbs:
+                self._cbs["<Button-1>"](self._ev(wx, wy))
 
-        def _on_btn_release(self, _w, e):
-            if e.button == 1 and "<ButtonRelease-1>" in self._cbs:
-                self._cbs["<ButtonRelease-1>"](self._ev(e))
-            return True
+        def _on_b1_release(self, _g, _n, wx, wy):
+            self._btn1 = False
+            if "<ButtonRelease-1>" in self._cbs:
+                self._cbs["<ButtonRelease-1>"](self._ev(wx, wy))
 
-        def _on_motion(self, _w, e):
-            if "<B1-Motion>" in self._cbs:
-                self._cbs["<B1-Motion>"](self._ev(e))
-            return True
+        def _on_b3_press(self, _g, _n, wx, wy):
+            if "<Button-3>" in self._cbs:
+                self._cbs["<Button-3>"](self._ev(wx, wy))
+
+        def _on_motion(self, _c, wx, wy):
+            ev = self._ev(wx, wy)
+            if self._btn1 and "<B1-Motion>" in self._cbs:
+                self._cbs["<B1-Motion>"](ev)
+
+        def _on_leave(self, _c):
+            if not self._btn1:
+                self._ptr = (-1000, -1000)
 
         def bind(self, seq, fn):
             self._cbs[seq] = fn
@@ -278,29 +305,27 @@ else:
             self._GLib.timeout_add(ms, lambda: (fn(), False)[1])
 
         def winfo_pointerxy(self):
-            try:
-                disp = self._Gdk.Display.get_default()
-                _, px, py = disp.get_default_seat().get_pointer().get_position()
-                return int(px), int(py)
-            except Exception:
-                return -1000, -1000
+            return self._ptr
 
         def update(self, img, x, y):
-            if (int(x), int(y)) != self._pos:
-                self._pos = (int(x), int(y))
-                self.win.move(int(x), int(y))
+            nx, ny = int(x), int(y)
+            if (nx, ny) != self._pos:
+                self._pos = (nx, ny)
+                self._LS.set_margin(self.win, self._LS.Edge.LEFT, nx)
+                self._LS.set_margin(self.win, self._LS.Edge.TOP, ny)
             self._buf = rgba_to_bgra_premul(img)
             self._surf = self._cairo.ImageSurface.create_for_data(
                 memoryview(self._buf), self._cairo.FORMAT_ARGB32, self.w, self.h, self.w * 4
             )
-            self.win.queue_draw()
+            self.area.queue_draw()
 
         def destroy(self):
             self.win.destroy()
-            self._Gtk.main_quit()
+            if self._loop.is_running():
+                self._loop.quit()
 
         def mainloop(self):
-            self._Gtk.main()
+            self._loop.run()
 
 
 
