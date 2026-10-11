@@ -323,22 +323,35 @@ class AudioMuter:
             if self.muted_controls:
                 return
             try:
-                import comtypes
-                from pycaw.pycaw import AudioUtilities, ISimpleAudioVolume
-                comtypes.CoInitialize()
                 my_pid = os.getpid()
-                sessions = AudioUtilities.GetAllSessions()
-                for session in sessions:
-                    try:
-                        proc = session.Process
-                        if proc and proc.pid == my_pid:
+                if IS_WIN:
+                    import comtypes
+                    from pycaw.pycaw import AudioUtilities, ISimpleAudioVolume
+                    comtypes.CoInitialize()
+                    sessions = AudioUtilities.GetAllSessions()
+                    for session in sessions:
+                        try:
+                            proc = session.Process
+                            if proc and proc.pid == my_pid:
+                                continue
+                            vol = session._ctl.QueryInterface(ISimpleAudioVolume)
+                            if vol.GetMute() == 0:
+                                vol.SetMute(1, None)
+                                self.muted_controls.append(vol)
+                        except Exception:
+                            pass
+                elif shutil.which("pactl"):
+                    import json
+                    raw = subprocess.check_output(["pactl", "-f", "json", "list", "sink-inputs"], timeout=1.0)
+                    for item in json.loads(raw):
+                        props = item.get("properties") or {}
+                        if item.get("mute") or props.get("application.process.id") == str(my_pid):
                             continue
-                        vol = session._ctl.QueryInterface(ISimpleAudioVolume)
-                        if vol.GetMute() == 0:
-                            vol.SetMute(1, None)
-                            self.muted_controls.append(vol)
-                    except Exception:
-                        pass
+                        if "python" in (props.get("node.name") or "").lower():
+                            continue
+                        idx = str(item["index"])
+                        subprocess.run(["pactl", "set-sink-input-mute", idx, "1"], check=False)
+                        self.muted_controls.append(idx)
                 logger.info(f"Muted {len(self.muted_controls)} background audio session(s).")
             except Exception as e:
                 logger.warning(f"AudioMuter mute error: {e}")
@@ -348,9 +361,12 @@ class AudioMuter:
             if not self.muted_controls:
                 return
             count = 0
-            for vol in self.muted_controls:
+            for ctrl in self.muted_controls:
                 try:
-                    vol.SetMute(0, None)
+                    if IS_WIN:
+                        ctrl.SetMute(0, None)
+                    else:
+                        subprocess.run(["pactl", "set-sink-input-mute", str(ctrl), "0"], check=False)
                     count += 1
                 except Exception:
                     pass
@@ -378,6 +394,38 @@ def play_click(kind: str = "start"):
             pass
 
     threading.Thread(target=_run, daemon=True).start()
+
+
+def paste_text(text: str, target: int = 0):
+    """Copies text to clipboard and injects it into the active window on Windows or Linux."""
+    if IS_WIN:
+        subprocess.run(["clip"], input=text.encode("utf-16le"), check=True)
+        if target and user32.IsWindow(target):
+            try:
+                user32.SetForegroundWindow(target)
+            except Exception:
+                pass
+        time.sleep(0.04)
+        user32.keybd_event(0x11, 0, 0, 0)
+        user32.keybd_event(0x56, 0, 0, 0)
+        user32.keybd_event(0x56, 0, 0x0002, 0)
+        user32.keybd_event(0x11, 0, 0x0002, 0)
+    else:
+        data = text.encode("utf-8")
+        for clip_cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "-b", "-i"]):
+            if shutil.which(clip_cmd[0]):
+                subprocess.run(clip_cmd, input=data, check=False, timeout=1.0)
+                break
+        time.sleep(0.03)
+        if shutil.which("wtype") and subprocess.run(["wtype", "--", text], check=False).returncode == 0:
+            return
+        if shutil.which("hyprctl") and subprocess.run(
+            ["hyprctl", "dispatch", "sendshortcut", "CTRL, V, activewindow"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
+        ).returncode == 0:
+            return
+        if shutil.which("xdotool"):
+            subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+v"], check=False)
 
 
 def trim_silence(audio: np.ndarray, sample_rate: int = 16000, threshold_db: float = -46.0) -> np.ndarray:
@@ -785,18 +833,7 @@ class WisprPillApp:
 
                 if text:
                     t_paste_start = time.perf_counter()
-                    subprocess.run(["clip"], input=text.encode("utf-16le"), check=True)
-                    if target and user32.IsWindow(target):
-                        try:
-                            user32.SetForegroundWindow(target)
-                        except Exception:
-                            pass
-                    time.sleep(0.04)
-                    # Inject Ctrl + V
-                    user32.keybd_event(0x11, 0, 0, 0)
-                    user32.keybd_event(0x56, 0, 0, 0)
-                    user32.keybd_event(0x56, 0, 0x0002, 0)
-                    user32.keybd_event(0x11, 0, 0x0002, 0)
+                    paste_text(text, target)
                     pasted = True
                     total_latency_ms = (time.perf_counter() - t_release) * 1000
                     logger.info(f"Pasted in {(time.perf_counter() - t_paste_start)*1000:.1f}ms. Total latency: {total_latency_ms:.1f}ms")
