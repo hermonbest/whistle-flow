@@ -140,6 +140,33 @@ class TestWhistleFlowSmoke(unittest.TestCase):
             srv.close()
             sock_path.unlink(missing_ok=True)
 
+    def test_trim_silence_bounds(self):
+        """Verify RMS silence trimming strips leading/trailing silence while preserving voiced signal."""
+        from whisper_flow import trim_silence
+        sr = 16000
+        lead = np.zeros(sr // 2, dtype=np.float32)
+        t = np.linspace(0, 0.5, sr // 2, endpoint=False)
+        voice = (0.3 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+        tail = np.zeros(sr // 2, dtype=np.float32)
+        audio = np.concatenate([lead, voice, tail])
+        trimmed = trim_silence(audio, sample_rate=sr)
+        self.assertLess(len(trimmed), len(audio))
+        self.assertGreaterEqual(len(trimmed), len(voice))
+
+    @unittest.skipIf(os.name == "nt", "XDG desktop autostart test is for Linux")
+    def test_linux_autostart_desktop_entry(self):
+        """Verify setup_permanent_autostart writes a valid XDG .desktop entry on Linux."""
+        import tempfile
+        from setup_autostart import setup_permanent_autostart
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            setup_permanent_autostart(autostart_dir=tmp_dir)
+            desktop_file = tmp_dir / "whistle-flow.desktop"
+            self.assertTrue(desktop_file.exists())
+            content = desktop_file.read_text(encoding="utf-8")
+            self.assertIn("[Desktop Entry]", content)
+            self.assertIn("whisper_flow.py", content)
+
 if __name__ == "__main__":
     unittest.main()
 
