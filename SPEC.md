@@ -19,10 +19,10 @@ Deliver a 100% local, sub-second voice dictation pill on **Windows and Linux** m
 - **Window & Graphics:**
   - Shared `PIL` (Pillow) 3x supersampled compositor + `rgba_to_bgra_premul()` premultiplied BGRA buffer
   - **Windows:** `tkinter` + Win32 `UpdateLayeredWindow` / GDI DIBSection (`LayeredSurface`)
-  - **Linux:** `gi.repository.Gtk` (GTK 3.0) + `cairo.ImageSurface` (`FORMAT_ARGB32`) (`GtkPillBackend`) with click-through input region and Hyprland floating/no-focus rules
+  - **Linux:** `gi.repository.Gtk` (GTK 4.0) + `Gtk4LayerShell` (`Layer.OVERLAY`, `KeyboardMode.NONE`) + `cairo.ImageSurface` (`FORMAT_ARGB32`) (`GtkPillBackend`) with click-through input region and 1:1 global cursor drag tracking via Hyprland's UNIX socket (`cursorpos`)
 - **Input, IPC & Paste:**
   - **Windows:** `keyboard` hook (`Ctrl+Space`, `F8`, `Esc`), `clip` + Win32 `keybd_event` (`Ctrl+V`), `CreateMutexW` single-instance lock
-  - **Linux:** UNIX datagram socket (`$XDG_RUNTIME_DIR/whistle_flow.sock`) + CLI flags (`--press`, `--release`, `--toggle`, `--cancel`), automatic Hyprland `CTRL+Space` (`bind`/`bindr`) registration via `hyprctl`, `wl-copy`/`xclip` + `wtype`/`xdotool` text injection, `fcntl.flock` single-instance lock
+  - **Linux:** UNIX datagram socket (`$XDG_RUNTIME_DIR/whistle_flow.sock`) + CLI flags (`--press`, `--release`, `--toggle`, `--cancel`), automatic Hyprland `CTRL+Space` (`bind`/`bindr` + Lua `hl.bind` via `hyprctl eval`), `wl-copy`/`xclip` + `wtype`/`hyprctl`/`xdotool` text injection, `fcntl.flock` single-instance lock
 
 ---
 

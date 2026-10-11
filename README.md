@@ -1,29 +1,53 @@
 # 🎙️ Whistle Flow
 
-An ambient, lightweight, ultra-fast local voice dictation pill for **Windows and Linux** — inspired by the design and fluid physics of **Wispr Flow**, powered on-device with **INT8 Vector Acceleration** (`faster-whisper` via CTranslate2).
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux%20(Wayland%20%26%20X11)-0078D4?style=flat-square)](#)
+[![Engine](https://img.shields.io/badge/STT-faster--whisper%20INT8-10B981?style=flat-square)](#)
+[![Latency](https://img.shields.io/badge/latency-~500ms%20(100%25%20Offline)-F59E0B?style=flat-square)](#)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
 
-Speak into any application on your machine and have your words transcribed and typed into your active text box in under **half a second** after releasing <kbd>Ctrl</kbd> + <kbd>Space</kbd> — with **zero cloud dependencies** and **no focus loss**.
+An ambient, lightweight, ultra-fast local voice dictation pill for **Windows and Linux** — inspired by the design and fluid physics of **Wispr Flow**, powered 100% on-device with **INT8 Vector Acceleration** (`faster-whisper` via CTranslate2).
 
----
-
-## ✨ Features
-
-- **Ambient Per-Pixel Alpha Capsule UI:** Pixel-perfect floating capsule with soft Gaussian drop shadows and outer aurora glow — powered by Win32 `UpdateLayeredWindow` (GDI DIBSection) on Windows and GTK3 + Cairo (`cairo.FORMAT_ARGB32`) on Linux.
-- **Push-To-Talk & Tap-To-Lock (<kbd>Ctrl</kbd> + <kbd>Space</kbd>):** Hold <kbd>Ctrl</kbd> + <kbd>Space</kbd> ($> 300\text{ms}$) to talk and release to paste immediately. Quick tap ($< 300\text{ms}$) locks into hands-free dictation mode; tap <kbd>Ctrl</kbd> + <kbd>Space</kbd> again to finish.
-- **Background Audio Muting:** Automatically mutes other background audio streams (Spotify, YouTube, Discord, browsers) while recording via `pycaw` (Windows) or `pactl` (Linux PulseAudio/PipeWire), restoring volume the instant recording stops or is cancelled.
-- **Soft Tactile Audio Clicks:** Subtle, low-volume exponential-decay tactile clicks synthesized via `sounddevice`.
-- **Hardware INT8 Vector Acceleration:** Uses AVX-512 VNNI / AVX2 neural vector instructions via `faster-whisper` (CTranslate2 INT8) to decode 15 seconds of speech in **`~500 ms`**.
-- **Dynamic Silence Trimming:** Energy-based RMS silence gating trims leading and trailing dead air to eliminate Whisper hallucinations and keep latency ultra-low.
-- **Spring-Damper Dynamics:** Smooth, elastic animation that expands from a compact idle pill ($70 \times 26\text{px}$) to an active dictation bar ($190 \times 46\text{px}$) with natural physics.
-- **21-Bar Real-Time Aurora Waveform:** Dynamic multi-harmonic audio visualizer reacting in real-time to your voice volume with aurora gradient sweeps during processing.
-- **Never Steals Focus:** Click or hotkey-trigger the pill without pulling keyboard focus away from your editor, terminal, browser, Slack, or Discord (`WS_EX_NOACTIVATE` on Windows; non-focusable popup + Hyprland `nofocus` window rules on Linux).
-- **100% Offline & Private:** Audio never leaves your machine.
+Speak into any application on your machine and have your words transcribed and pasted into your active text box in **under half a second** after releasing <kbd>Ctrl</kbd> + <kbd>Space</kbd> — with **zero cloud dependencies**, **zero subscription fees**, and **zero focus loss**.
 
 ---
 
-## 🏗️ Architecture (Windows & Linux)
+## ✨ Key Features
 
-```
+- **Ambient Per-Pixel Alpha Capsule UI:** Floating capsule with soft Gaussian drop shadows and outer aurora glow — rendered via Win32 `UpdateLayeredWindow` (GDI DIBSection) on Windows and **GTK4 + `Gtk4LayerShell` (`Layer.OVERLAY`) + Cairo (`FORMAT_ARGB32`)** on Linux Wayland.
+- **Always On Top, Never Steals Focus:**
+  - **Windows:** Uses `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` with periodic `HWND_TOPMOST` enforcement.
+  - **Linux (Wayland / Hyprland):** Runs directly on the compositor's `wlr-layer-shell` **`OVERLAY` layer** with `KeyboardMode.NONE` — floating above fullscreen apps without ever being tiled or pulling keyboard focus away from your editor, terminal, or browser.
+- **Push-To-Talk & Tap-To-Lock (<kbd>Ctrl</kbd> + <kbd>Space</kbd>):**
+  - **Hold** <kbd>Ctrl</kbd> + <kbd>Space</kbd> ($> 300\text{ms}$) to talk; release to transcribe and paste immediately.
+  - **Quick Tap** <kbd>Ctrl</kbd> + <kbd>Space</kbd> ($< 300\text{ms}$) to lock into hands-free dictation mode; tap <kbd>Ctrl</kbd> + <kbd>Space</kbd> again to finish.
+- **1:1 Smooth Cursor Dragging:** Reposition the pill anywhere on screen. On Windows it tracks global Win32 `GetCursorPos`; on Wayland/Hyprland it queries global compositor cursor coordinates (`cursorpos` in `~0.04 ms`) to eliminate surface-relative feedback jitter.
+- **Automatic Background Audio Muting:** Automatically mutes background music and media streams (Spotify, YouTube, Discord, browsers) while recording via `pycaw` (Windows) or `pactl` (Linux PulseAudio/PipeWire), restoring volume the instant recording stops or is cancelled.
+- **Hardware INT8 Vector Acceleration:** Uses AVX-512 VNNI / AVX2 integer instructions via `faster-whisper` (`tiny.en`, `int8`) to decode 15 seconds of speech in **`~500 ms`** on standard laptop CPUs.
+- **Dynamic RMS Silence Trimming:** Energy-based silence gating trims leading and trailing dead air before inference to prevent Whisper hallucinations and keep latency ultra-low.
+- **Spring-Damper Physics & 21-Bar Aurora Waveform:** Smoothly expands from a compact idle pill ($70 \times 26\text{px}$) to an active dictation bar ($190 \times 46\text{px}$) with a 21-bar multi-harmonic waveform and processing aurora sweep.
+- **Subtle Tactile Audio Cues:** Soft, low-volume exponential-decay tactile clicks synthesized in memory via `sounddevice`.
+- **100% Offline & Private:** Voice audio never leaves your RAM.
+
+---
+
+## 🖥️ Cross-Platform Subsystem Matrix
+
+| Subsystem | Windows 10 / 11 (`IS_WIN = True`) | Linux Wayland / X11 (`IS_WIN = False`) |
+| :--- | :--- | :--- |
+| **Overlay Window** | Win32 `UpdateLayeredWindow` (`LayeredSurface`) | GTK4 + `Gtk4LayerShell` (`Layer.OVERLAY`) + Cairo (`GtkPillBackend`) |
+| **Fullscreen Z-Order** | `SetWindowPos(..., HWND_TOPMOST, SWP_NOACTIVATE)` | Wayland `zwlr_layer_shell_v1` `Layer.OVERLAY` + `KeyboardMode.NONE` |
+| **1:1 Drag Tracking** | Win32 `GetCursorPos` | Hyprland UNIX socket `cursorpos` (`0.04ms`) with surface fallback |
+| **Global Hotkeys** | `keyboard` low-level hook (<kbd>Ctrl+Space</kbd>, <kbd>F8</kbd>, <kbd>Esc</kbd>) | `AF_UNIX` datagram IPC (`whistle_flow.sock`) + auto Hyprland `bind`/`bindr` |
+| **Background Audio Mute** | `pycaw` (`ISimpleAudioVolume` per session) | `pactl` (`list sink-inputs` / `set-sink-input-mute` per stream) |
+| **Clipboard & Auto-Paste** | `clip` + Win32 `keybd_event` (<kbd>Ctrl+V</kbd>) | `wl-copy` / `xclip` / `xsel` + `wtype` / `hyprctl sendshortcut` / `xdotool` |
+| **Single-Instance Lock** | Named Win32 Mutex (`WhistleFlowSingleInstanceMutex`) | `fcntl.flock` on `$XDG_RUNTIME_DIR/whistle_flow.lock` |
+| **Boot Autostart** | `HKCU\...\Run` Registry + `shell:startup` VBS | XDG Desktop Entry (`~/.config/autostart/whistle-flow.desktop`) |
+
+---
+
+## 🏗️ Architecture
+
+```text
 User Voice (16 kHz) ──→ sounddevice (InputStream)
                                │
                ┌───────────────┴───────────────┐
@@ -33,65 +57,54 @@ User Voice (16 kHz) ──→ sounddevice (InputStream)
                │                               ▼
                ▼                     RMS Energy Silence Gating
   Premultiplied BGRA Surface                   │
-  ├─ Windows: UpdateLayeredWindow              ▼
-  └─ Linux:   GTK3 + Cairo ARGB32       faster-whisper (INT8)
-                                     (AVX-512 VNNI Acceleration)
+  ├─ Windows: Win32 UpdateLayeredWindow        ▼
+  └─ Linux:   GTK4 LayerShell + Cairo   faster-whisper (INT8)
+              (Wayland Layer.OVERLAY)  (AVX-512 VNNI / AVX2)
                                                │
                                                ▼
                                       Instant Auto-Paste
                               ├─ Windows: clip + Win32 Ctrl+V
-                              └─ Linux:   wl-copy/xclip + wtype/xdotool
+                              └─ Linux:   wl-copy/xclip + wtype/hyprctl/xdotool
 ```
 
 ---
 
-## ⚡ Why Is It So Fast? (How It Works)
+## ⚡ Why Is It So Fast?
 
 Whistle Flow went through three generational performance evolutions to reach sub-second speeds on standard laptop CPUs:
 
 | Evolution Phase | Sentence Latency (15s Audio) | Primary Bottleneck Solved |
 | :--- | :--- | :--- |
-| **Phase 1: Naive Streaming + Cloud Checks** | ~27.0 seconds | Secret Hugging Face network timeouts (15-20s) and thread mutex deadlocks |
-| **Phase 2: Offline Single-Pass (Standard Whisper)** | ~7.1 seconds | Cut background queue overhead; ran 100% locally on CPU |
-| **Phase 3: INT8 Vector Acceleration (Current)** | **~0.5 seconds** | **13× speedup** using Intel AVX-512 VNNI hardware integer instructions |
+| **Phase 1: Naive Streaming + Cloud Checks** | ~27.0 seconds | Hugging Face network metadata checks (15–20s) and thread mutex contention |
+| **Phase 2: Offline Single-Pass (FP32 Whisper)** | ~7.1 seconds | Cut background queue overhead; ran 100% locally on CPU |
+| **Phase 3: INT8 Vector Acceleration (Current)** | **~0.5 seconds** | **13× speedup** using AVX-512 VNNI / AVX2 8-bit integer instructions |
 
-### The 3 Core Engineering Breakthroughs
-
-#### 1. Hardware INT8 Quantization (AVX-512 VNNI / AVX2)
-- **The Problem:** Standard neural speech engines run math in 32-bit floating point (`float32`). On a laptop CPU, multiplying billions of 32-bit floating point numbers sequentially takes ~140ms per word.
-- **The Fix:** Using `faster-whisper` (backed by CTranslate2), the neural weights are quantized to **8-bit integers (INT8)**, slashing decode time on a 15-second speech from 7,000ms down to **~500ms**.
-
-#### 2. The "Ponytail" Single-Pass Pipeline
-- **The Problem:** Processing speech in streaming chunks on CPU requires the transformer attention layers to re-evaluate all previous words on every single chunk ($O(N^2)$ quadratic complexity).
-- **The Fix:** While you talk, Whistle Flow uses virtually **0% CPU** — it captures raw audio into a memory queue and drives the 21-bar live waveform visualizer. The instant you release <kbd>Ctrl</kbd> + <kbd>Space</kbd>, it runs **a single atomic decode pass** with energy-based silence trimming.
-
-#### 3. Local-First Model Caching
-- **The Problem:** Checking remote model metadata over HTTPS before inference stalls startup when offline or throttled.
-- **The Fix:** `WhisperModel("tiny.en", compute_type="int8", local_files_only=True)` loads directly from disk cache in ~150ms (downloading only once on initial setup if not yet cached).
+1. **Hardware INT8 Quantization:** Using `faster-whisper` (CTranslate2), neural weights are quantized to 8-bit integers (`int8`), slashing decode time on a 15-second utterance from ~7,000ms down to **~500ms**.
+2. **Single-Pass Atomic Decode:** Streaming speech in small chunks on a CPU forces transformer attention layers to re-evaluate prior tokens repeatedly ($O(N^2)$ work). Instead, Whistle Flow uses nearly **0% CPU** while you speak — buffering raw audio and driving the 60 FPS visualizer — and executes a single atomic pass with RMS silence trimming the moment you release <kbd>Ctrl</kbd> + <kbd>Space</kbd>.
+3. **Local-First Model Caching:** `WhisperModel("tiny.en", compute_type="int8", local_files_only=True)` loads directly from local disk cache in ~150ms without making network requests (downloading automatically only once on first install).
 
 ---
 
 ## 🚀 Quick Start Guide
 
-### 🐧 Linux Guide (Wayland / Hyprland / X11)
+### 🐧 Linux Installation (Wayland / Hyprland / X11)
 
-#### 1. Prerequisites
-- Python 3.10+ with system GTK3 & Cairo bindings (`python-gobject`, `python-cairo`, `portaudio` — pre-installed on most Arch/Omarchy, Ubuntu, and Fedora desktops)
-- Recommended clipboard/typing utilities:
-  - **Wayland / Hyprland:** `wl-clipboard` (`wl-copy`) and `wtype`
-  - **X11:** `xclip` (or `xsel`) and `xdotool`
-  - **Audio muting:** `pactl` (`libpulse` / `pipewire-pulse`)
+#### 1. System Prerequisites
+Install Python 3.10+, GTK4, `gtk4-layer-shell`, Cairo bindings, PortAudio, and Wayland/X11 clipboard + typing utilities:
 
 ```bash
 # Arch Linux / Omarchy
-sudo pacman -S --needed python-gobject python-cairo portaudio wl-clipboard wtype libpulse
+sudo pacman -S --needed python-gobject python-cairo gtk4 gtk4-layer-shell portaudio wl-clipboard wtype libpulse
 
 # Ubuntu / Debian
-sudo apt install -y python3-gi python3-gi-cairo gir1.2-gtk-3.0 libportaudio2 wl-clipboard wtype pulseaudio-utils
+sudo apt install -y python3-gi python3-gi-cairo gir1.2-gtk-4.0 libgtk4-layer-shell0 libportaudio2 wl-clipboard wtype pulseaudio-utils
+
+# Fedora
+sudo dnf install -y python3-gobject python3-cairo gtk4 gtk4-layer-shell portaudio wl-clipboard wtype pulseaudio-utils
 ```
 
-#### 2. Install
-Create a virtual environment with `--system-site-packages` (so it can access system `gi` / `cairo`) and install the Python dependencies:
+#### 2. Clone & Install Python Dependencies
+Create a virtual environment with `--system-site-packages` (so Python can access system `gi` / GTK4 / Cairo bindings) and install the requirements:
 
 ```bash
 git clone https://github.com/hermonbest/whistle-flow.git
@@ -100,91 +113,85 @@ python3 -m venv --system-site-packages .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-#### 3. Run
+#### 3. Launch Whistle Flow
 ```bash
 .venv/bin/python whisper_flow.py
 ```
-- **On Hyprland:** Whistle Flow automatically registers <kbd>Ctrl</kbd> + <kbd>Space</kbd> (press & release) and <kbd>F8</kbd> at startup via `hyprctl` — no root access required.
-- **On GNOME / KDE / Sway / i3 / Custom WMs:** You can bind your desktop shortcut to communicate over the built-in sub-millisecond UNIX socket:
-  - **Press (`Ctrl+Space` down):** `/path/to/.venv/bin/python /path/to/whisper_flow.py --press`
-  - **Release (`Ctrl+Space` up):** `/path/to/.venv/bin/python /path/to/whisper_flow.py --release`
-  - **Toggle (`Ctrl+Space` or `F8`):** `/path/to/.venv/bin/python /path/to/whisper_flow.py --toggle`
-  - **Cancel (`Esc`):** `/path/to/.venv/bin/python /path/to/whisper_flow.py --cancel`
 
-#### 4. Start on Boot (Linux Autostart)
+- **Hyprland Users (Automatic Setup):** Whistle Flow automatically registers <kbd>Ctrl</kbd> + <kbd>Space</kbd> (press & release) and <kbd>F8</kbd> at startup (supporting both standard `hyprctl keyword` and Hyprland 0.56+ Lua `hl.bind` via `hyprctl eval`).
+- **GNOME / KDE / Sway / i3 / Custom WMs:** Bind your desktop shortcuts to signal the running pill over its sub-millisecond UNIX datagram socket (`$XDG_RUNTIME_DIR/whistle_flow.sock`):
+  - **Press (<kbd>Ctrl+Space</kbd> down):** `/path/to/.venv/bin/python /path/to/whisper_flow.py --press`
+  - **Release (<kbd>Ctrl+Space</kbd> up):** `/path/to/.venv/bin/python /path/to/whisper_flow.py --release`
+  - **Toggle (<kbd>Ctrl+Space</kbd> or <kbd>F8</kbd>):** `/path/to/.venv/bin/python /path/to/whisper_flow.py --toggle`
+  - **Cancel (<kbd>Esc</kbd>):** `/path/to/.venv/bin/python /path/to/whisper_flow.py --cancel`
+
+#### 4. Enable Autostart on Login (Linux)
 ```bash
 .venv/bin/python setup_autostart.py
 ```
-This generates `~/.config/autostart/whistle-flow.desktop`. An `fcntl.flock` lock on `$XDG_RUNTIME_DIR/whistle_flow.lock` ensures only one instance runs at a time.
+Creates `~/.config/autostart/whistle-flow.desktop`. An `fcntl.flock` lock on `$XDG_RUNTIME_DIR/whistle_flow.lock` ensures only one instance ever runs.
 
 ---
 
-### 🪟 Windows Guide (Windows 10 / 11)
+### 🪟 Windows Installation (Windows 10 / 11)
 
 #### 1. Prerequisites
 - Windows 10 or Windows 11
 - Python 3.10+
 - Working microphone
 
-#### 2. Install
+#### 2. Clone & Install Python Dependencies
 ```powershell
 git clone https://github.com/hermonbest/whistle-flow.git
 cd whistle-flow
 pip install -r requirements.txt
 ```
+*(Note: Windows-specific packages `keyboard` and `pycaw` are installed automatically via environment markers in `requirements.txt`.)*
 
-#### 3. Run
-Launch the interactive floating pill immediately:
+#### 3. Launch Whistle Flow
+Run interactively from a terminal:
 ```powershell
 python whisper_flow.py
 ```
-Or run silently in the background (no console window):
+Or launch silently in the background (no console window):
 ```cmd
 wscript run_pill.vbs
 ```
 
-#### 4. Start on Boot (Windows Autostart)
+#### 4. Enable Autostart on Boot (Windows)
 ```powershell
 python setup_autostart.py
 ```
-*(Or double-click `install_startup.bat` in the project folder.)*
+*(Or double-click `install_startup.bat` in File Explorer.)*
 
-This automatically detects `pythonw.exe`, generates `run_pill.vbs` with absolute paths, and registers it in both the Windows Registry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) and the Windows Startup folder. A named mutex (`WhistleFlowSingleInstanceMutex`) prevents duplicate instances.
+This automatically locates `pythonw.exe`, updates `run_pill.vbs` with your exact paths, and registers Whistle Flow in both `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` and the Windows `shell:startup` folder.
 
 ---
 
-## ⌨️ Controls & Hotkeys
+## ⌨️ Controls & Shortcuts
 
-| Action | Control | Description |
+| Action | Shortcut / Gesture | Behavior |
 | :--- | :--- | :--- |
-| **Push-To-Talk** | Hold <kbd>Ctrl</kbd> + <kbd>Space</kbd> ($> 300\text{ms}$) | Speak while holding; release to immediately stop and paste |
-| **Hands-Free Lock** | Tap <kbd>Ctrl</kbd> + <kbd>Space</kbd> ($< 300\text{ms}$) | Quick tap locks recording on; tap <kbd>Ctrl</kbd> + <kbd>Space</kbd> again when finished |
-| **Fallback Toggle** | <kbd>F8</kbd> | Classic toggle shortcut |
-| **Click / Drag** | Mouse Left-Click & Drag | Click pill to toggle; drag anywhere on screen to reposition |
-| **Cancel** | <kbd>Esc</kbd> | Immediately discard current recording without pasting |
-| **Close** | Right-click on pill | Clean exit |
+| **Push-To-Talk** | Hold <kbd>Ctrl</kbd> + <kbd>Space</kbd> ($> 300\text{ms}$) | Speak while holding; release to immediately transcribe and paste |
+| **Hands-Free Lock** | Tap <kbd>Ctrl</kbd> + <kbd>Space</kbd> ($< 300\text{ms}$) | Quick tap locks recording on; tap <kbd>Ctrl</kbd> + <kbd>Space</kbd> again to finish and paste |
+| **Fallback Toggle** | <kbd>F8</kbd> | Toggle hands-free recording on or off |
+| **Click / Reposition** | Left-Click / Drag Pill | Click pill to toggle recording; drag anywhere on screen to reposition |
+| **Cancel Recording** | <kbd>Esc</kbd> | Discard current recording immediately without pasting |
+| **Exit Application** | Right-Click on Pill | Cleanly shut down the floating pill |
 
 ---
 
-## 🧪 How to Test It
+## 🧪 Verification & Testing
 
-### A. Live Interactive Test
-1. **Launch the pill:**
-   - **Linux:** `.venv/bin/python whisper_flow.py`
-   - **Windows:** `python whisper_flow.py`
-   You will see the compact dark pill floating near the bottom center of your screen.
-2. **Test Push-To-Talk (Hold <kbd>Ctrl</kbd> + <kbd>Space</kbd>):**
-   - Click into any text editor, terminal, browser input, or chat box.
-   - **Press and hold** <kbd>Ctrl</kbd> + <kbd>Space</kbd>.
-   - The pill springs open, turns white, mutes background music, and the 21 waveform bars react to your voice.
-   - Say: *"This is a test of Whistle Flow push to talk."*
-   - **Release** <kbd>Ctrl</kbd> + <kbd>Space</kbd>.
-   - The pill pulses green and types your words directly into the focused window.
-3. **Test Hands-Free Mode (Tap <kbd>Ctrl</kbd> + <kbd>Space</kbd>):**
-   - Quickly **tap** <kbd>Ctrl</kbd> + <kbd>Space</kbd> ($< 300\text{ms}$) and release.
-   - The pill stays open in hands-free recording mode. Speak your sentence, then tap <kbd>Ctrl</kbd> + <kbd>Space</kbd> again to finish and paste.
+### 1. Live Dictation Walkthrough
+1. Start Whistle Flow (`.venv/bin/python whisper_flow.py` on Linux or `python whisper_flow.py` on Windows). The compact dark capsule appears near the bottom center of your display.
+2. Focus any text input (code editor, terminal, browser, Slack, or Discord).
+3. **Hold <kbd>Ctrl</kbd> + <kbd>Space</kbd>**, speak a sentence (*"Testing Whistle Flow local dictation"*), and **release <kbd>Ctrl</kbd> + <kbd>Space</kbd>**.
+4. The pill flashes green and pastes the transcribed sentence into your active window in `~0.5s`.
 
-### B. Automated Smoke Test Suite
+### 2. Automated Smoke Test Suite
+Run the cross-platform unit and integration test suite:
+
 ```bash
 # Linux
 .venv/bin/python -m unittest discover tests
@@ -193,37 +200,51 @@ This automatically detects `pythonw.exe`, generates `run_pill.vbs` with absolute
 python -m unittest discover tests
 ```
 
-Tests verify:
-- `faster-whisper` INT8 transcription load & inference speed.
-- Premultiplied BGRA surface conversion (`rgba_to_bgra_premul`) for Win32 GDI and Linux Cairo.
+The 9-test verification suite covers:
+- `faster-whisper` (`tiny.en`, `int8`) model load and sub-second inference latency.
+- Premultiplied BGRA surface conversion (`rgba_to_bgra_premul`) shared by Win32 GDI and Linux Cairo.
 - Push-To-Talk ($> 300\text{ms}$) vs Tap-To-Lock ($< 300\text{ms}$) state transitions.
-- Leading/trailing RMS silence trimming (`trim_silence`).
-- Background audio muter (`AudioMuter`) lifecycle.
-- Linux `AF_UNIX` datagram IPC roundtrip and XDG `.desktop` autostart generation.
+- Dynamic RMS leading/trailing silence trimming (`trim_silence`) and full tail preservation.
+- Background audio muter (`AudioMuter`) mute/unmute lifecycle.
+- Linux `AF_UNIX` datagram IPC roundtrip (`--press`, `--release`, `--toggle`, `--cancel`) and XDG `.desktop` autostart generation.
 
 ---
 
-## 📦 File Structure
+## 🛠️ Troubleshooting
+
+- **Linux: `ModuleNotFoundError: No module named 'gi'`**
+  Ensure your virtual environment was created with `--system-site-packages` (`python3 -m venv --system-site-packages .venv`) and `python-gobject` + `python-cairo` are installed via your system package manager.
+- **Linux (Wayland): Pill gets tiled or covered by fullscreen windows**
+  Ensure `gtk4-layer-shell` (`libgtk4-layer-shell.so.0`) is installed. Whistle Flow uses `Gtk4LayerShell` on `Layer.OVERLAY` so the pill floats above fullscreen surfaces without tiling.
+- **Linux: Text is copied to clipboard but not automatically pasted**
+  Install `wtype` and `wl-clipboard` on Wayland (`sudo pacman -S wtype wl-clipboard` or `sudo apt install wtype wl-clipboard`), or `xdotool` and `xclip` on X11.
+- **First launch takes a few seconds**
+  On the very first run, `faster-whisper` downloads the ~75 MB `tiny.en` model into your local Hugging Face cache. Every subsequent launch loads strictly offline from disk in `~150 ms`.
+
+---
+
+## 📦 Repository Structure
 
 ```text
-├── .gitignore          # Git ignore rules
-├── LICENSE             # MIT License
-├── README.md           # Linux & Windows user guide
-├── SPEC.md             # Technical design specification
-├── install_startup.bat # 1-click Windows startup installer forwarder
-├── requirements.txt    # Cross-platform production dependencies
-├── run_pill.vbs        # Background Windows script host launcher
-├── setup_autostart.py  # Cross-platform autostart configurator (Windows Registry/VBS & Linux XDG)
-├── whisper_flow.py     # Main application engine (Win32 LayeredSurface + Linux GTK3/Cairo)
+├── .gitignore            # Git ignore rules (excludes .venv, logs, runtime caches)
+├── LICENSE               # MIT License
+├── README.md             # Project documentation & cross-platform user guide
+├── SPEC.md               # Technical architecture & subsystem specification
+├── install_startup.bat   # 1-click Windows startup installer launcher
+├── requirements.txt      # Cross-platform Python dependencies with OS markers
+├── run_pill.vbs          # Windowless Windows Script Host background launcher
+├── setup_autostart.py    # Cross-platform boot autostart installer (Windows & Linux)
+├── whisper_flow.py       # Core engine (Win32 LayeredSurface + Linux GTK4 LayerShell)
 ├── docs/
-│   └── active_context.md # Development history and milestones
+│   └── active_context.md # Engineering log & chronological milestone history
 └── tests/
-    └── test_smoke.py   # Cross-platform automated smoke test suite
+    └── test_smoke.py     # Automated cross-platform smoke & latency test suite
 ```
 
 ---
 
 ## 📄 License
 
-This project is licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE).
+
 

@@ -1,10 +1,10 @@
 # Active Context
 
 ## Current Status
-Implemented and verified:
+Implemented and verified across **Windows 10/11** and **Linux (Wayland / Hyprland / X11)**:
 1. Push-To-Talk and Tap-To-Lock state machine with primary hotkey <kbd>Ctrl + Space</kbd> (hold $> 300\text{ms}$ = PTT, tap $< 300\text{ms}$ = hands-free lock).
-2. Live streaming chunk transcription (`needle.stream`) and RMS silence trimming for instantaneous (< 50ms) release-to-paste latency.
-3. Preserved full visual 21-bar real-time aurora waveform animation and per-pixel alpha layered window.
+2. Single-pass atomic `faster-whisper` (`tiny.en`, `int8`, `beam_size=1`) transcription with dynamic RMS silence trimming (`~500 ms` inference latency, 100% offline).
+3. Full 21-bar real-time aurora waveform animation and per-pixel alpha capsule on both Windows (`UpdateLayeredWindow`) and Linux (`GTK4 + Gtk4LayerShell Layer.OVERLAY + Cairo ARGB32`), with strict `IS_WIN` isolation ensuring zero changes to Windows behavior.
 
 ## Completed Milestones
 - **2026-10-10:** Verified Python 3.11 and installed `cactus-needle` 3.1.4.
@@ -24,13 +24,12 @@ Implemented and verified:
 - **2026-10-10:** Updated `README.md` to accurately document the streamlined, single-engine architecture and 1-click installer.
 - **2026-10-10:** Repository published and synced to `https://github.com/hermonbest/whistle-flow.git`.
 - **2026-10-11 (`3f462f5`):** Guarded Win32 APIs (`ctypes.windll`, `wintypes`, `LayeredSurface`, `tkinter`) behind `IS_WIN` in `whisper_flow.py`, added `sys_platform == 'win32'` markers to `requirements.txt`, and verified `faster-whisper` INT8 smoke tests on Linux (6/6 passing in 1.38s).
-- **2026-10-11 (`b80d94a`):** Implemented `GtkPillBackend` (GTK3 + Cairo premultiplied BGRA surface) and shared `rgba_to_bgra_premul()` in `whisper_flow.py`, with click-through padding region and automatic Hyprland `windowrulev2` floating/no-focus/pin rules.
+- **2026-10-11 (`b80d94a`):** Implemented `GtkPillBackend` (Cairo premultiplied BGRA surface) and shared `rgba_to_bgra_premul()` in `whisper_flow.py`, with click-through padding region.
 - **2026-10-11 (`4c078e9`):** Added fast early CLI IPC dispatch (`--press`, `--release`, `--toggle`, `--cancel`), `AF_UNIX` datagram listener (`$XDG_RUNTIME_DIR/whistle_flow.sock`), `fcntl.flock` single-instance lock, and automatic Hyprland `CTRL+Space` (`bind`/`bindr`), `F8`, and `Escape` (`bindn`) registration.
 - **2026-10-11 (`50d8458`):** Extended `AudioMuter` with Linux `pactl` per-stream mute/unmute (excluding own PID) and implemented cross-platform `paste_text()` supporting `wl-copy`/`wtype`/`hyprctl`/`xclip`/`xdotool`.
-- **2026-10-11 (`9e4e6c5`):** Added Linux XDG autostart (`~/.config/autostart/whistle-flow.desktop`) in `setup_autostart.py` and expanded `tests/test_smoke.py` to 9 cross-platform tests (all passing in 1.69s).
+- **2026-10-11 (`9e4e6c5` & `1871359`):** Added Linux XDG autostart (`~/.config/autostart/whistle-flow.desktop`) in `setup_autostart.py`, expanded `tests/test_smoke.py` to 9 cross-platform tests, and added Hyprland 0.56 Lua `hl.bind` (`hyprctl eval`) support for <kbd>Ctrl + Space</kbd>.
+- **2026-10-11 (`afc7cf9`):** Upgraded `GtkPillBackend` to **GTK4 + `Gtk4LayerShell` (`Layer.OVERLAY` + `KeyboardMode.NONE`)** via `libgtk4-layer-shell.so.0` so the pill renders on the Wayland compositor's overlay layer above fullscreen windows without ever being tiled or stealing focus.
+- **2026-10-11 (`73ec02d` & `f2f6bcb`):** Eliminated Wayland drag oscillation by querying global cursor coordinates (`cursorpos`, `0.04ms`) over Hyprland's UNIX socket during drag in `tick()`, strictly gated behind `if not IS_WIN:` so the Windows execution path remains 100% untouched.
 
 ## Status
-- Fully operational on both Windows and Linux with 1:1 per-pixel alpha visuals, sub-second `faster-whisper` INT8 transcription, background audio muting, and push-to-talk / tap-to-lock controls.
-
-## Immediate Next Steps
-- Optional: Run `python setup_autostart.py` to enable automatic startup on Linux login, or launch `.venv/bin/python whisper_flow.py`.
+- Fully operational on both Windows and Linux with 1:1 per-pixel alpha visuals, Wayland `Layer.OVERLAY` fullscreen persistence, smooth 1:1 cursor dragging, sub-second `faster-whisper` INT8 transcription, background audio muting, and <kbd>Ctrl + Space</kbd> push-to-talk / tap-to-lock controls.
