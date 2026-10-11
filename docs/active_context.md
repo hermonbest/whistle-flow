@@ -23,6 +23,14 @@ Implemented and verified:
 - **2026-10-10:** Completed `/ponytail-audit` pruning: eliminated legacy fallback code, dropped `cactus-needle` dependency, removed stale assets, simplified startup forwarder.
 - **2026-10-10:** Updated `README.md` to accurately document the streamlined, single-engine architecture and 1-click installer.
 - **2026-10-10:** Repository published and synced to `https://github.com/hermonbest/whistle-flow.git`.
+- **2026-10-11 (`3f462f5`):** Guarded Win32 APIs (`ctypes.windll`, `wintypes`, `LayeredSurface`, `tkinter`) behind `IS_WIN` in `whisper_flow.py`, added `sys_platform == 'win32'` markers to `requirements.txt`, and verified `faster-whisper` INT8 smoke tests on Linux (6/6 passing in 1.38s).
+- **2026-10-11 (`b80d94a`):** Implemented `GtkPillBackend` (GTK3 + Cairo premultiplied BGRA surface) and shared `rgba_to_bgra_premul()` in `whisper_flow.py`, with click-through padding region and automatic Hyprland `windowrulev2` floating/no-focus/pin rules.
+- **2026-10-11 (`4c078e9`):** Added fast early CLI IPC dispatch (`--press`, `--release`, `--toggle`, `--cancel`), `AF_UNIX` datagram listener (`$XDG_RUNTIME_DIR/whistle_flow.sock`), `fcntl.flock` single-instance lock, and automatic Hyprland `CTRL+Space` (`bind`/`bindr`), `F8`, and `Escape` (`bindn`) registration.
+- **2026-10-11 (`50d8458`):** Extended `AudioMuter` with Linux `pactl` per-stream mute/unmute (excluding own PID) and implemented cross-platform `paste_text()` supporting `wl-copy`/`wtype`/`hyprctl`/`xclip`/`xdotool`.
+- **2026-10-11 (`9e4e6c5`):** Added Linux XDG autostart (`~/.config/autostart/whistle-flow.desktop`) in `setup_autostart.py` and expanded `tests/test_smoke.py` to 9 cross-platform tests (all passing in 1.69s).
 
 ## Status
-- Fully operational, lean, and running ambiently in background. Sub-second (~500ms) paste latency on paragraph speech with 100% local, self-contained dependencies.
+- Fully operational on both Windows and Linux with 1:1 per-pixel alpha visuals, sub-second `faster-whisper` INT8 transcription, background audio muting, and push-to-talk / tap-to-lock controls.
+
+## Immediate Next Steps
+- Optional: Run `python setup_autostart.py` to enable automatic startup on Linux login, or launch `.venv/bin/python whisper_flow.py`.
