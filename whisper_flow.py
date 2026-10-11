@@ -3,6 +3,7 @@ import sys
 import math
 import time
 import queue
+import socket
 import logging
 import threading
 import subprocess
@@ -10,6 +11,24 @@ import ctypes
 from pathlib import Path
 
 IS_WIN = sys.platform == "win32"
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+SOCK_PATH = RUNTIME_DIR / "whistle_flow.sock"
+LOCK_PATH = RUNTIME_DIR / "whistle_flow.lock"
+
+
+def send_ipc_command(cmd: str, sock_path: Path = SOCK_PATH) -> bool:
+    """Sends a PTT command ('press', 'release', 'toggle', 'cancel') to the running Linux instance."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.sendto(cmd.encode("utf-8"), str(sock_path))
+        return True
+    except Exception:
+        return False
+
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] in ("--press", "--release", "--toggle", "--cancel"):
+    send_ipc_command(sys.argv[1].lstrip("-"))
+    sys.exit(0)
 
 LOG_FILE = Path(__file__).resolve().parent / "whisper_flow.log"
 logging.basicConfig(
@@ -559,6 +578,16 @@ class WisprPillApp:
         self.tick()
 
     # ------------------------------------------------------------------ input
+    def handle_ipc_command(self, cmd: str):
+        if cmd == "press":
+            self.ptt.on_press()
+        elif cmd == "release":
+            self.ptt.on_release()
+        elif cmd == "toggle":
+            self.ptt.toggle()
+        elif cmd == "cancel":
+            self.cancel()
+
     def setup_controls(self):
         self.root.bind("<Button-1>", self.on_press)
         self.root.bind("<B1-Motion>", self.on_drag)
@@ -591,6 +620,40 @@ class WisprPillApp:
                 keyboard.add_hotkey("esc", self.cancel, suppress=False)
             except Exception as e:
                 logger.warning(f"Direct keyboard hook unavailable ({e}); using desktop/IPC binds.")
+
+        if not IS_WIN:
+            self._start_ipc_listener()
+            if shutil.which("hyprctl"):
+                py = sys.executable
+                script = Path(__file__).resolve()
+                binds = "; ".join([
+                    "keyword unbind CTRL, SPACE",
+                    f"keyword bind CTRL, SPACE, exec, \"{py}\" \"{script}\" --press",
+                    f"keyword bindr CTRL, SPACE, exec, \"{py}\" \"{script}\" --release",
+                    f"keyword bind , F8, exec, \"{py}\" \"{script}\" --toggle",
+                    f"keyword bindn , Escape, exec, \"{py}\" \"{script}\" --cancel",
+                ])
+                subprocess.run(["hyprctl", "--batch", binds], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                logger.info("Registered Hyprland hotkeys (Ctrl+Space PTT/Tap-to-Lock, F8, Esc).")
+
+    def _start_ipc_listener(self, sock_path: Path = SOCK_PATH):
+        try:
+            sock_path.unlink(missing_ok=True)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            srv.bind(str(sock_path))
+
+            def _listen():
+                while True:
+                    try:
+                        data, _ = srv.recvfrom(64)
+                        cmd = data.decode("utf-8", errors="ignore").strip()
+                        self.handle_ipc_command(cmd)
+                    except Exception:
+                        break
+
+            threading.Thread(target=_listen, daemon=True).start()
+        except Exception as e:
+            logger.warning(f"IPC socket setup error: {e}")
 
     def on_press(self, e):
         self.press_xy = (e.x_root, e.y_root)
@@ -894,10 +957,18 @@ class WisprPillApp:
 
 
 if __name__ == "__main__":
-    kernel32 = ctypes.windll.kernel32
-    mutex = kernel32.CreateMutexW(None, False, "WhistleFlowSingleInstanceMutex")
-    ERROR_ALREADY_EXISTS = 183
-    if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
-        # Another instance is already running
-        sys.exit(0)
+    if IS_WIN:
+        kernel32 = ctypes.windll.kernel32
+        mutex = kernel32.CreateMutexW(None, False, "WhistleFlowSingleInstanceMutex")
+        ERROR_ALREADY_EXISTS = 183
+        if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+            # Another instance is already running
+            sys.exit(0)
+    else:
+        import fcntl
+        _lock_file = open(LOCK_PATH, "w")
+        try:
+            fcntl.flock(_lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(0)
     WisprPillApp().run()

@@ -121,6 +121,25 @@ class TestWhistleFlowSmoke(unittest.TestCase):
         self.assertLessEqual(np.max(np.abs(wave)), 0.10)
         self.assertEqual(wave.dtype, np.float32)
 
+    @unittest.skipIf(os.name == "nt", "AF_UNIX datagram IPC test is for Linux")
+    def test_ipc_socket_roundtrip(self):
+        """Verify send_ipc_command delivers press/release commands over AF_UNIX datagram socket."""
+        import socket
+        import tempfile
+        from whisper_flow import send_ipc_command
+        sock_path = Path(tempfile.gettempdir()) / f"wf_test_{os.getpid()}.sock"
+        sock_path.unlink(missing_ok=True)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            srv.bind(str(sock_path))
+            srv.settimeout(1.0)
+            self.assertTrue(send_ipc_command("press", sock_path))
+            data, _ = srv.recvfrom(64)
+            self.assertEqual(data.decode("utf-8"), "press")
+        finally:
+            srv.close()
+            sock_path.unlink(missing_ok=True)
+
 if __name__ == "__main__":
     unittest.main()
 
