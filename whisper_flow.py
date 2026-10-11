@@ -198,6 +198,8 @@ else:
             self._surf = None
             self._buf = None
             self._loop = GLib.MainLoop()
+            sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+            self._hypr_sock = f"{os.environ.get('XDG_RUNTIME_DIR')}/hypr/{sig}/.socket.sock" if sig else None
 
             css = Gtk.CssProvider()
             css.load_from_data(b"window, drawingarea { background: transparent; border: none; box-shadow: none; }")
@@ -269,9 +271,21 @@ else:
                 cr.set_source_surface(self._surf, 0, 0)
                 cr.paint()
 
+        def _hypr_cursor(self):
+            if self._hypr_sock:
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.connect(self._hypr_sock)
+                        s.sendall(b"cursorpos")
+                        x_s, y_s = s.recv(64).decode().split(",")
+                        return int(x_s), int(y_s)
+                except Exception:
+                    pass
+            return None
+
         def _ev(self, wx, wy):
-            rx = int(self._pos[0] + wx)
-            ry = int(self._pos[1] + wy)
+            hc = self._hypr_cursor()
+            rx, ry = hc if hc else (int(self._pos[0] + wx), int(self._pos[1] + wy))
             self._ptr = (rx, ry)
             return type("Ev", (), {"x_root": rx, "y_root": ry})()
 
@@ -281,6 +295,8 @@ else:
                 self._cbs["<Button-1>"](self._ev(wx, wy))
 
         def _on_b1_release(self, _g, _n, wx, wy):
+            if not self._btn1:
+                return
             self._btn1 = False
             if "<ButtonRelease-1>" in self._cbs:
                 self._cbs["<ButtonRelease-1>"](self._ev(wx, wy))
@@ -289,7 +305,12 @@ else:
             if "<Button-3>" in self._cbs:
                 self._cbs["<Button-3>"](self._ev(wx, wy))
 
-        def _on_motion(self, _c, wx, wy):
+        def _on_motion(self, c, wx, wy):
+            if self._btn1:
+                state = c.get_current_event_state()
+                if not (state & self._Gdk.ModifierType.BUTTON1_MASK):
+                    self._on_b1_release(None, 0, wx, wy)
+                    return
             ev = self._ev(wx, wy)
             if self._btn1 and "<B1-Motion>" in self._cbs:
                 self._cbs["<B1-Motion>"](ev)
@@ -305,7 +326,8 @@ else:
             self._GLib.timeout_add(ms, lambda: (fn(), False)[1])
 
         def winfo_pointerxy(self):
-            return self._ptr
+            hc = self._hypr_cursor()
+            return hc if hc else self._ptr
 
         def update(self, img, x, y):
             nx, ny = int(x), int(y)
@@ -896,8 +918,10 @@ class WisprPillApp:
         if abs(self.vel) < 1e-3 and abs(target - self.expand) < 1e-3:
             self.expand, self.vel = target, 0.0
 
-        # Hover (pointer inside the idle pill)
+        # Hover & fast-drag tracking (pointer inside the idle pill)
         px, py = self.root.winfo_pointerxy()
+        if self.dragging and px >= 0 and py >= 0:
+            self.on_drag(type("Ev", (), {"x_root": px, "y_root": py})())
         cxs, cys = self.x + WIN_W / 2, self.y + WIN_H / 2
         inside = abs(px - cxs) < (IDLE_W / 2 + 10) and abs(py - cys) < (IDLE_H / 2 + 8) and not active
         self.hover += ((1.0 if inside else 0.0) - self.hover) * (1 - math.exp(-14 * dt))
