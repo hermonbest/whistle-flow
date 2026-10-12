@@ -1,17 +1,29 @@
 import os
 import sys
+import socket
+
+IS_WIN = sys.platform == "win32"
+_RUNTIME_DIR_STR = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+
+if not IS_WIN and __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] in ("--press", "--release", "--toggle", "--cancel"):
+    try:
+        socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).sendto(
+            sys.argv[1].lstrip("-").encode("utf-8"), f"{_RUNTIME_DIR_STR}/whistle_flow.sock"
+        )
+    except Exception:
+        pass
+    os._exit(0)
+
 import math
 import time
 import queue
-import socket
 import logging
 import threading
 import subprocess
 import ctypes
 from pathlib import Path
 
-IS_WIN = sys.platform == "win32"
-RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+RUNTIME_DIR = Path(_RUNTIME_DIR_STR)
 SOCK_PATH = RUNTIME_DIR / "whistle_flow.sock"
 LOCK_PATH = RUNTIME_DIR / "whistle_flow.lock"
 
@@ -24,11 +36,6 @@ def send_ipc_command(cmd: str, sock_path: Path = SOCK_PATH) -> bool:
         return True
     except Exception:
         return False
-
-
-if not IS_WIN and __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] in ("--press", "--release", "--toggle", "--cancel"):
-    send_ipc_command(sys.argv[1].lstrip("-"))
-    sys.exit(0)
 
 LOG_FILE = Path(__file__).resolve().parent / "whisper_flow.log"
 logging.basicConfig(
@@ -510,32 +517,28 @@ class PttController:
         self.press_time = 0.0
         self.lock = threading.Lock()
 
-    def on_press(self):
+    def on_press(self, now: float = None):
         with self.lock:
-            self.press_time = time.perf_counter()
             if not self.is_recording:
+                self.press_time = time.perf_counter() if now is None else now
                 self.is_recording = True
                 self.is_locked = False
                 self.on_start()
 
-    def on_release(self):
+    def on_release(self, now: float = None):
         with self.lock:
             if not self.is_recording:
                 return
-            duration = time.perf_counter() - self.press_time
-            if duration >= self.HOLD_THRESHOLD:
-                # Held: Push-To-Talk -> finish and paste
+            t = time.perf_counter() if now is None else now
+            duration = t - self.press_time
+            if self.is_locked or duration >= self.HOLD_THRESHOLD:
+                # Held PTT or stopping locked hands-free -> finish and paste
                 self.is_recording = False
                 self.is_locked = False
                 self.on_stop()
             else:
-                # Tap: Toggle lock
-                if self.is_locked:
-                    self.is_recording = False
-                    self.is_locked = False
-                    self.on_stop()
-                else:
-                    self.is_locked = True
+                # Quick initial tap (< 300ms) -> lock into hands-free mode
+                self.is_locked = True
 
     def toggle(self):
         with self.lock:

@@ -2,42 +2,8 @@ import os
 from pathlib import Path
 import unittest
 import numpy as np
+from whisper_flow import PttController
 
-class PttController:
-    HOLD_THRESHOLD = 0.30
-
-    def __init__(self, on_start, on_stop):
-        self.on_start = on_start
-        self.on_stop = on_stop
-        self.is_recording = False
-        self.is_locked = False
-        self.press_time = 0.0
-
-    def on_press(self, now):
-        self.press_time = now
-        if not self.is_recording:
-            self.is_recording = True
-            self.on_start()
-
-    def on_release(self, now):
-        if not self.is_recording:
-            return
-        duration = now - self.press_time
-        if duration >= self.HOLD_THRESHOLD:
-            self.is_recording = False
-            self.is_locked = False
-            self.on_stop()
-        else:
-            if self.is_locked:
-                self.is_recording = False
-                self.is_locked = False
-                self.on_stop()
-            else:
-                self.is_locked = True
-
-    def cancel(self):
-        self.is_recording = False
-        self.is_locked = False
 
 class TestWhistleFlowSmoke(unittest.TestCase):
 
@@ -87,6 +53,23 @@ class TestWhistleFlowSmoke(unittest.TestCase):
         ptt.on_release(now=12.08)
         self.assertEqual(len(stopped), 1)
         self.assertFalse(ptt.is_recording)
+
+    def test_ptt_missed_release_recovers_on_first_tap(self):
+        """If OS drops a release event after a hold, a single subsequent tap immediately stops and pastes."""
+        started = []
+        stopped = []
+        ptt = PttController(lambda: started.append(1), lambda: stopped.append(1))
+        # User holds starting at t=10.0, release event dropped by compositor
+        ptt.on_press(now=10.0)
+        self.assertTrue(ptt.is_recording)
+        self.assertFalse(ptt.is_locked)
+
+        # User taps once at t=15.0 (80ms tap) to unstick and paste
+        ptt.on_press(now=15.0)
+        ptt.on_release(now=15.08)
+        self.assertEqual(len(stopped), 1)
+        self.assertFalse(ptt.is_recording)
+        self.assertFalse(ptt.is_locked)
 
     def test_faster_whisper_int8_transcription(self):
         """Verify faster-whisper INT8 model loads and transcribes silence in < 200ms."""
