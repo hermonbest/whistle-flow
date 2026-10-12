@@ -136,6 +136,20 @@ class TestWhistleFlowSmoke(unittest.TestCase):
         self.assertLess(len(trimmed), len(audio))
         self.assertGreaterEqual(len(trimmed), len(voice))
 
+    def test_trim_silence_noisy_room_floor(self):
+        """Verify adaptive silence trimming strips -38 dB ambient mic noise floor before/after speech."""
+        from whisper_flow import trim_silence
+        sr = 16000
+        rng = np.random.default_rng(42)
+        lead_noise = rng.normal(0.0, 0.012, sr).astype(np.float32)   # ~ -38 dB room noise (1.0s)
+        t = np.linspace(0, 0.5, sr // 2, endpoint=False)
+        voice = (0.25 * np.sin(2 * np.pi * 300 * t)).astype(np.float32)  # ~ -15 dB speech (0.5s)
+        tail_noise = rng.normal(0.0, 0.012, sr).astype(np.float32)   # ~ -38 dB room noise (1.0s)
+        audio = np.concatenate([lead_noise, voice, tail_noise])
+        trimmed = trim_silence(audio, sample_rate=sr)
+        self.assertLess(len(trimmed), int(sr * 0.8))
+        self.assertGreaterEqual(len(trimmed), len(voice))
+
     @unittest.skipIf(os.name == "nt", "XDG desktop autostart test is for Linux")
     def test_linux_autostart_desktop_entry(self):
         """Verify setup_permanent_autostart writes a valid XDG .desktop entry on Linux."""

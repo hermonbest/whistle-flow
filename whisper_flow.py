@@ -470,12 +470,28 @@ def paste_text(text: str, target: int = 0):
             if shutil.which(clip_cmd[0]):
                 subprocess.run(clip_cmd, input=data, check=False, timeout=1.0)
                 break
-        time.sleep(0.03)
-        if shutil.which("wtype") and subprocess.run(["wtype", "--", text], check=False).returncode == 0:
-            return
-        if shutil.which("hyprctl") and subprocess.run(
-            ["hyprctl", "dispatch", "sendshortcut", "CTRL, V, activewindow"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
+        if shutil.which("wl-copy"):
+            subprocess.run(["wl-copy", "--primary"], input=data, check=False, timeout=1.0)
+        time.sleep(0.02)
+        if shutil.which("hyprctl"):
+            lua_paste = (
+                "local w = hl.get_active_window(); local term = false; "
+                "if w and w.tags then for _, t in ipairs(w.tags) do "
+                'if t:gsub("%*$", "") == "terminal" then term = true break end end end; '
+                'local m = term and "SHIFT" or "CTRL"; local k = term and "Insert" or "V"; '
+                'hl.dispatch(hl.dsp.send_key_state({ mods = m, key = k, state = "down" })); '
+                'hl.timer(function() hl.dispatch(hl.dsp.send_key_state({ mods = m, key = k, state = "up" })) end, { timeout = 40, type = "oneshot" })'
+            )
+            res = subprocess.run(["hyprctl", "eval", lua_paste], capture_output=True, text=True)
+            if res.returncode == 0 and "ok" in (res.stdout or "").lower():
+                return
+            if subprocess.run(
+                ["hyprctl", "dispatch", "sendshortcut", "CTRL, V, activewindow"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
+            ).returncode == 0:
+                return
+        if shutil.which("wtype") and subprocess.run(
+            ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"], check=False
         ).returncode == 0:
             return
         if shutil.which("xdotool"):
@@ -483,7 +499,7 @@ def paste_text(text: str, target: int = 0):
 
 
 def trim_silence(audio: np.ndarray, sample_rate: int = 16000, threshold_db: float = -46.0) -> np.ndarray:
-    """Trims leading and trailing silence using RMS energy gating."""
+    """Trims leading and trailing silence using adaptive RMS energy gating."""
     if len(audio) == 0:
         return audio
     frame_len = int(sample_rate * 0.02)  # 20ms frames
@@ -493,7 +509,9 @@ def trim_silence(audio: np.ndarray, sample_rate: int = 16000, threshold_db: floa
     frames = audio[:num_frames * frame_len].reshape(num_frames, frame_len)
     rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-9)
     db = 20.0 * np.log10(rms)
-    voiced = np.where(db > threshold_db)[0]
+    noise_floor_db = float(np.percentile(db, 15))
+    eff_threshold_db = max(threshold_db, min(-28.0, noise_floor_db + 8.0))
+    voiced = np.where(db > eff_threshold_db)[0]
     if len(voiced) == 0:
         return audio
     pad = int(sample_rate * 0.08)  # 80ms padding
