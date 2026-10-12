@@ -725,20 +725,28 @@ class WisprPillApp:
                 py = sys.executable
                 script = Path(__file__).resolve()
                 lua_cmd = (
+                    "if not _G.wf_binds_registered then "
+                    "_G.wf_binds_registered = true; _G.wf_ptt_down = false; "
+                    f'local p = function() _G.wf_ptt_down = true; hl.exec_cmd("{py} -S {script} --press") end; '
+                    f'local r = function() if _G.wf_ptt_down then _G.wf_ptt_down = false; hl.exec_cmd("{py} -S {script} --release") end end; '
                     'hl.unbind("CTRL + SPACE"); '
-                    f'o.bind("CTRL + SPACE", "Whistle Flow (push-to-talk)", "{py} {script} --press"); '
-                    f'o.bind("CTRL + SPACE", "Whistle Flow stop (push-to-talk)", "{py} {script} --release", {{ release = true }}); '
+                    'hl.bind("CTRL + SPACE", p, { description = "Whistle Flow (push-to-talk)" }); '
+                    'hl.bind("CTRL + SPACE", r, { description = "Whistle Flow stop (push-to-talk)", release = true }); '
+                    'hl.bind("SPACE", r, { release = true, non_consuming = true }); '
+                    'hl.bind("CTRL + Control_L", r, { release = true, non_consuming = true }); '
+                    'hl.bind("CTRL + Control_R", r, { release = true, non_consuming = true }); '
                     'hl.unbind("F8"); '
-                    f'o.bind("F8", "Whistle Flow toggle", "{py} {script} --toggle")'
+                    f'o.bind("F8", "Whistle Flow toggle", "{py} -S {script} --toggle"); '
+                    "end"
                 )
                 res = subprocess.run(["hyprctl", "eval", lua_cmd], capture_output=True, text=True)
                 if res.returncode != 0 or "ok" not in (res.stdout or "").lower():
                     binds = "; ".join([
                         "keyword unbind CTRL, SPACE",
-                        f"keyword bind CTRL, SPACE, exec, \"{py}\" \"{script}\" --press",
-                        f"keyword bindr CTRL, SPACE, exec, \"{py}\" \"{script}\" --release",
-                        f"keyword bind , F8, exec, \"{py}\" \"{script}\" --toggle",
-                        f"keyword bindn , Escape, exec, \"{py}\" \"{script}\" --cancel",
+                        f"keyword bind CTRL, SPACE, exec, \"{py}\" -S \"{script}\" --press",
+                        f"keyword bindr CTRL, SPACE, exec, \"{py}\" -S \"{script}\" --release",
+                        f"keyword bind , F8, exec, \"{py}\" -S \"{script}\" --toggle",
+                        f"keyword bindn , Escape, exec, \"{py}\" -S \"{script}\" --cancel",
                     ])
                     subprocess.run(["hyprctl", "--batch", binds], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 logger.info("Registered Hyprland hotkeys (Ctrl+Space PTT/Tap-to-Lock, F8).")
