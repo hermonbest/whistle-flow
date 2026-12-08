@@ -1,9 +1,12 @@
 import os
 import sys
+import gc
 import io
 import math
 import re
 import time
+
+_PROCESS_T0 = time.perf_counter()
 import wave
 import queue
 import json
@@ -56,7 +59,6 @@ import sounddevice as sd
 import tkinter as tk
 import keyboard
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
-from faster_whisper import WhisperModel
 
 # ---------------------------------------------------------------------------
 # Windows plumbing (DPI awareness + per-pixel-alpha layered window)
@@ -71,6 +73,7 @@ except Exception:
 
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
+kernel32 = ctypes.windll.kernel32
 
 user32.GetDC.argtypes = [ctypes.c_void_p]
 user32.GetDC.restype = ctypes.c_void_p
@@ -85,10 +88,50 @@ user32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssi
 user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
                                 ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+user32.OpenClipboard.restype = wintypes.BOOL
+user32.EmptyClipboard.restype = wintypes.BOOL
+user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+user32.SetClipboardData.restype = ctypes.c_void_p
+user32.CloseClipboard.restype = wintypes.BOOL
+kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+kernel32.GlobalAlloc.restype = ctypes.c_void_p
+kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+kernel32.GlobalUnlock.restype = wintypes.BOOL
 gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
 gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
 gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 gdi32.SelectObject.restype = ctypes.c_void_p
+
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+
+
+def set_clipboard_text(text: str) -> bool:
+    """Copy Unicode text to Windows clipboard in < 0.5 ms without spawning clip.exe."""
+    data = (text + "\0").encode("utf-16-le")
+    for _ in range(3):
+        if user32.OpenClipboard(None):
+            try:
+                user32.EmptyClipboard()
+                hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+                if not hmem:
+                    return False
+                ptr = kernel32.GlobalLock(hmem)
+                if not ptr:
+                    return False
+                try:
+                    ctypes.memmove(ptr, data, len(data))
+                finally:
+                    kernel32.GlobalUnlock(hmem)
+                user32.SetClipboardData(CF_UNICODETEXT, hmem)
+                return True
+            finally:
+                user32.CloseClipboard()
+        time.sleep(0.002)
+    return False
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -264,7 +307,7 @@ SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
 
 
 class LayeredSurface:
-    """Pushes RGBA PIL images to a window with true per-pixel alpha (smooth edges, soft shadow)."""
+    """Pushes RGBA/BGRA images to a window with true per-pixel alpha (smooth edges, soft shadow)."""
 
     def __init__(self, hwnd, w, h):
         self.hwnd, self.w, self.h = hwnd, w, h
@@ -284,20 +327,24 @@ class LayeredSurface:
         self.blend = BLENDFUNCTION(0, 0, 255, 1)  # AC_SRC_OVER + AC_SRC_ALPHA
         self.size = wintypes.SIZE(w, h)
         self.src = wintypes.POINT(0, 0)
+        self._out = np.empty((h, w, 4), dtype=np.uint8)
+
+    def update_bgra(self, bgra: np.ndarray, x, y):
+        ctypes.memmove(self.bits, bgra.ctypes.data, bgra.nbytes)
+        pt = wintypes.POINT(int(x), int(y))
+        user32.UpdateLayeredWindow(self.hwnd, self.hdc_screen, ctypes.byref(pt), ctypes.byref(self.size),
+                                   self.hdc_mem, ctypes.byref(self.src), 0, ctypes.byref(self.blend), 2)
 
     def update(self, img, x, y):
         arr = np.asarray(img, dtype=np.uint8)
         a = arr[..., 3:4].astype(np.uint16)
         rgb = (arr[..., :3].astype(np.uint16) * a + 127) // 255  # premultiply
-        out = np.empty((self.h, self.w, 4), dtype=np.uint8)
+        out = self._out
         out[..., 0] = rgb[..., 2]
         out[..., 1] = rgb[..., 1]
         out[..., 2] = rgb[..., 0]
         out[..., 3] = arr[..., 3]
-        ctypes.memmove(self.bits, out.ctypes.data, out.nbytes)
-        pt = wintypes.POINT(int(x), int(y))
-        user32.UpdateLayeredWindow(self.hwnd, self.hdc_screen, ctypes.byref(pt), ctypes.byref(self.size),
-                                   self.hdc_mem, ctypes.byref(self.src), 0, ctypes.byref(self.blend), 2)
+        self.update_bgra(out, x, y)
 
 
 # ---------------------------------------------------------------------------
@@ -732,6 +779,14 @@ class WisprPillApp:
         # Audio / app state
         self.is_transcribing = False
         self.audio_queue = queue.Queue()
+        self._rec_lock = threading.Lock()
+        self._rec_chunks = []
+        self._rec_total_samples = 0
+        self._last_speech_sample = 0
+        self._stream_committed_samples = 0
+        self._stream_texts = []
+        self._stream_stop_event = threading.Event()
+        self._stream_thread = None
         self.stream = None
         self.last_target_hwnd = 0
         self.level_raw = 0.0
@@ -772,6 +827,22 @@ class WisprPillApp:
         self.last_t = time.perf_counter()
         self.last_sig = None
 
+        # High-FPS renderer caches & pre-allocated buffers (avoids per-frame PIL LANCZOS/GaussianBlur)
+        self._body_cache = {}
+        self._glow_cache = {}
+        self._frame_bgra = np.zeros((WIN_H, WIN_W, 4), dtype=np.uint8)
+        self._bar_bw = 210
+        self._bar_bh = ACT_H + 8
+        self._bar_bx0 = (WIN_W - self._bar_bw) // 2
+        self._bar_by0 = (WIN_H - self._bar_bh) // 2
+        byy, bxx = np.mgrid[0:self._bar_bh, 0:self._bar_bw].astype(np.float32)
+        self._bar_xx = bxx + self._bar_bx0
+        self._bar_yy = byy + self._bar_by0
+        try:
+            ctypes.windll.winmm.timeBeginPeriod(1)
+        except Exception:
+            pass
+
         # Mouse state
         self.drag_off = (0, 0)
         self.press_xy = (0, 0)
@@ -804,9 +875,23 @@ class WisprPillApp:
         self.root.bind("<ButtonRelease-1>", self.on_release)
         self.root.bind("<Button-3>", lambda e: self.on_close())
 
-        # Fallback hotkeys
+        # Fallback hotkeys & Ctrl+Space PTT
         keyboard.add_hotkey("f8", self.ptt.toggle, suppress=False)
         keyboard.add_hotkey("esc", self.cancel, suppress=False)
+        self._ctrl_space_down = False
+
+        def _on_space_down(_e):
+            if not self._ctrl_space_down and keyboard.is_pressed("ctrl"):
+                self._ctrl_space_down = True
+                self.ptt.on_press()
+
+        def _on_space_up(_e):
+            if self._ctrl_space_down:
+                self._ctrl_space_down = False
+                self.ptt.on_release()
+
+        keyboard.on_press_key("space", _on_space_down, suppress=False)
+        keyboard.on_release_key("space", _on_space_up, suppress=False)
 
         # Low-level Win+H hook: tap to toggle wake mode, hold to push-to-talk
         self.wake_hook = WinHotKeyHook(
@@ -976,6 +1061,10 @@ class WisprPillApp:
         self._stop_wake_listener()
         if self.wake_hook:
             self.wake_hook.stop()
+        try:
+            ctypes.windll.winmm.timeEndPeriod(1)
+        except Exception:
+            pass
         self.root.destroy()
         sys.exit(0)
 
@@ -1013,20 +1102,33 @@ class WisprPillApp:
     def warmup(self):
         try:
             t0 = time.perf_counter()
-            model = WhisperModel("tiny.en", device="cpu", compute_type="int8", local_files_only=True)
+            from faster_whisper import WhisperModel
+            cpu_threads = min(4, os.cpu_count() or 4)
+            model = WhisperModel(
+                "tiny.en",
+                device="cpu",
+                compute_type="int8",
+                local_files_only=True,
+                cpu_threads=cpu_threads,
+                num_workers=1,
+            )
             with self._whisper_lock:
                 segments, _ = model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language="en", beam_size=1)
                 list(segments)
             self.model = model
-            logger.info(f"Faster-Whisper INT8 model loaded and warmed up in {(time.perf_counter() - t0)*1000:.1f}ms.")
+            gc.collect()
+            logger.info(f"Faster-Whisper INT8 model loaded and warmed up in {(time.perf_counter() - t0)*1000:.1f}ms (total from start: {(time.perf_counter() - _PROCESS_T0)*1000:.1f}ms).")
         except Exception as e:
             logger.warning(f"Faster-Whisper local load notice: {e}. Trying default loader...")
             try:
-                model = WhisperModel("tiny.en", device="cpu", compute_type="int8")
+                from faster_whisper import WhisperModel
+                cpu_threads = min(4, os.cpu_count() or 4)
+                model = WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=cpu_threads, num_workers=1)
                 with self._whisper_lock:
                     segments, _ = model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language="en", beam_size=1)
                     list(segments)
                 self.model = model
+                gc.collect()
                 logger.info("Faster-Whisper INT8 model loaded successfully.")
             except Exception as e2:
                 logger.error(f"Faster-Whisper load error: {e2}")
@@ -1045,15 +1147,59 @@ class WisprPillApp:
 
     def _push_recording_chunk(self, indata: np.ndarray):
         flat = indata.flatten().copy()
+        db = audio_rms_db(indata)
+        with self._rec_lock:
+            self._rec_chunks.append(flat)
+            self._rec_total_samples += len(flat)
+            if db > -44.0:
+                self._last_speech_sample = self._rec_total_samples
         self.audio_queue.put(flat)
 
-        db = audio_rms_db(indata)
         self.level_raw = clamp((db + 52.0) / 38.0)
 
         if self.wake_dictating and time.perf_counter() >= self._echo_guard_until:
             action = self.endpointer.update(db)
             if action:
                 self._pending_wake_stop = action
+
+    def _streaming_worker(self):
+        """Overlaps Whisper inference with pauses during speech to cut stop-to-paste latency."""
+        while not self._stream_stop_event.is_set() and self.is_recording:
+            self._stream_stop_event.wait(0.12)
+            if self._stream_stop_event.is_set() or not self.is_recording or self.model is None:
+                break
+            with self._rec_lock:
+                total = self._rec_total_samples
+                committed = self._stream_committed_samples
+                silence_samples = total - self._last_speech_sample
+                uncommitted = total - committed
+                has_speech = self._last_speech_sample > committed
+                should_commit = has_speech and (
+                    (silence_samples >= int(SAMPLE_RATE * 0.40) and uncommitted >= int(SAMPLE_RATE * 0.45))
+                    or uncommitted >= int(SAMPLE_RATE * 4.0)
+                )
+                if not should_commit:
+                    continue
+                audio_all = np.concatenate(self._rec_chunks) if self._rec_chunks else np.empty(0, dtype=np.float32)
+                end_idx = len(audio_all)
+                chunk = audio_all[committed:end_idx]
+
+            trimmed = trim_silence(chunk)
+            if len(trimmed) < int(SAMPLE_RATE * 0.25):
+                with self._rec_lock:
+                    self._stream_committed_samples = max(self._stream_committed_samples, end_idx)
+                continue
+            try:
+                with self._whisper_lock:
+                    segments, _ = self.model.transcribe(trimmed, language="en", beam_size=1)
+                    part = " ".join(s.text.strip() for s in segments if s.text).strip()
+                with self._rec_lock:
+                    if not self._stream_stop_event.is_set() or self.is_transcribing:
+                        if part:
+                            self._stream_texts.append(part)
+                        self._stream_committed_samples = max(self._stream_committed_samples, end_idx)
+            except Exception as err:
+                logger.warning(f"Streaming chunk transcribe error: {err}")
 
     def start_recording(self, from_wake: bool = False):
         with self._state_lock:
@@ -1067,9 +1213,18 @@ class WisprPillApp:
             self.play_sound("start")
             logger.info("Recording started (Whisper INT8).")
 
-            # Clear audio queue
+            # Clear audio queue & streaming state
             while not self.audio_queue.empty():
                 self.audio_queue.get_nowait()
+            with self._rec_lock:
+                self._rec_chunks.clear()
+                self._rec_total_samples = 0
+                self._last_speech_sample = 0
+                self._stream_committed_samples = 0
+                self._stream_texts.clear()
+            self._stream_stop_event.clear()
+            self._stream_thread = threading.Thread(target=self._streaming_worker, daemon=True)
+            self._stream_thread.start()
 
             # Reuse open wake stream when always-listening is active to avoid duplicate mic handles
             if self.wake_stream is not None:
@@ -1104,12 +1259,17 @@ class WisprPillApp:
     def cancel(self):
         with self._state_lock:
             if self.is_recording:
+                self._stream_stop_event.set()
                 self.ptt.cancel()
                 self.wake_dictating = False
                 self._pending_wake_stop = None
                 self.level_raw = 0.0
                 self._close_stream()
                 self.audio_muter.unmute_all()
+                with self._rec_lock:
+                    self._rec_chunks.clear()
+                    self._stream_texts.clear()
+                    self._stream_committed_samples = 0
                 while not self.audio_queue.empty():
                     self.audio_queue.get_nowait()
                 if self.wake_mode:
@@ -1127,54 +1287,74 @@ class WisprPillApp:
             self.wake_dictating = False
             self._pending_wake_stop = None
             self.is_transcribing = True
+            self._stream_stop_event.set()
             self.level_raw = 0.0
             self._close_stream()
             self.audio_muter.unmute_all()
             self.play_sound("stop")
 
             target = self.last_target_hwnd
+            stream_thread = self._stream_thread
 
         def _worker():
             pasted = False
             text = ""
             try:
-                chunks = []
-                while not self.audio_queue.empty():
-                    chunks.append(self.audio_queue.get_nowait())
+                if stream_thread is not None and stream_thread.is_alive():
+                    stream_thread.join(timeout=1.5)
+
+                with self._rec_lock:
+                    chunks = list(self._rec_chunks)
+                    committed = self._stream_committed_samples
+                    prefix_parts = list(self._stream_texts)
+                    self._rec_chunks.clear()
+
+                if not chunks:
+                    while not self.audio_queue.empty():
+                        chunks.append(self.audio_queue.get_nowait())
 
                 if chunks:
                     audio = np.concatenate(chunks).flatten()
                     rec_duration = len(audio) / SAMPLE_RATE
-                    trimmed = trim_silence(audio)
+                    tail = audio[committed:] if committed < len(audio) else np.empty(0, dtype=np.float32)
+                    trimmed = trim_silence(tail)
                     trim_duration = len(trimmed) / SAMPLE_RATE
-                    logger.info(f"Key released. Audio: {rec_duration:.2f}s (trimmed: {trim_duration:.2f}s). Decoding with Whisper...")
+                    logger.info(
+                        f"Key released. Audio: {rec_duration:.2f}s (committed: {committed/SAMPLE_RATE:.2f}s, tail trimmed: {trim_duration:.2f}s)."
+                    )
 
+                    tail_text = ""
                     if len(trimmed) >= int(SAMPLE_RATE * 0.25):
                         t_decode_start = time.perf_counter()
                         try:
                             if self.model is not None:
                                 with self._whisper_lock:
                                     segments, _ = self.model.transcribe(trimmed, language="en", beam_size=1)
-                                    text = " ".join(s.text.strip() for s in segments if s.text).strip()
+                                    tail_text = " ".join(s.text.strip() for s in segments if s.text).strip()
                             decode_ms = (time.perf_counter() - t_decode_start) * 1000
-                            logger.info(f"Whisper decoded in {decode_ms:.1f}ms: '{text}'")
+                            logger.info(f"Whisper tail decoded in {decode_ms:.1f}ms: '{tail_text}'")
                         except Exception as err:
                             logger.error(f"Whisper transcribe error: {err}", exc_info=True)
 
+                    if tail_text:
+                        prefix_parts.append(tail_text)
+                    text = " ".join(p for p in prefix_parts if p).strip()
+
                 if text:
                     t_paste_start = time.perf_counter()
-                    subprocess.run(
-                        ["clip"],
-                        input=text.encode("utf-16le"),
-                        check=True,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-                    )
-                    if target and user32.IsWindow(target):
+                    if not set_clipboard_text(text):
+                        subprocess.run(
+                            ["clip"],
+                            input=text.encode("utf-16le"),
+                            check=True,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                        )
+                    if target and user32.IsWindow(target) and user32.GetForegroundWindow() != target:
                         try:
                             user32.SetForegroundWindow(target)
+                            time.sleep(0.01)
                         except Exception:
                             pass
-                    time.sleep(0.04)
                     # Inject Ctrl + V
                     user32.keybd_event(0x11, 0, 0, 0)
                     user32.keybd_event(0x56, 0, 0, 0)
@@ -1184,7 +1364,6 @@ class WisprPillApp:
                     total_latency_ms = (time.perf_counter() - t_release) * 1000
                     logger.info(f"Pasted in {(time.perf_counter() - t_paste_start)*1000:.1f}ms. Total latency: {total_latency_ms:.1f}ms")
 
-                time.sleep(0.08)
                 if pasted:
                     self.done_t = time.perf_counter()
                 if self.wake_mode:
@@ -1300,7 +1479,7 @@ class WisprPillApp:
                self.toast_msg if in_toast else "")
         if sig != self.last_sig:
             self.last_sig = sig
-            self.surface.update(self.compose(now), self.x, self.y)
+            self.surface.update_bgra(self.compose_bgra(now), self.x, self.y)
             delay = 15
         else:
             delay = 33
@@ -1328,6 +1507,179 @@ class WisprPillApp:
             self.bar_h[i] += (tgt - self.bar_h[i]) * (1 - math.exp(-rate * dt))
 
     # ------------------------------------------------------------------ rendering
+    def _rgba_to_premul_bgra(self, img: Image.Image) -> np.ndarray:
+        arr = np.asarray(img, dtype=np.uint8)
+        a = arr[..., 3:4].astype(np.uint16)
+        rgb_p = (arr[..., :3].astype(np.uint16) * a + 127) // 255
+        out = np.empty((arr.shape[0], arr.shape[1], 4), dtype=np.uint8)
+        out[..., 0] = rgb_p[..., 2]
+        out[..., 1] = rgb_p[..., 1]
+        out[..., 2] = rgb_p[..., 0]
+        out[..., 3] = arr[..., 3]
+        return out
+
+    def _get_body_layers(self, pw: float, ph: float, border_a: int, toast_msg: str, toast_col):
+        key = (round(pw, 1), round(ph, 1), border_a, toast_msg, toast_col if toast_msg else None)
+        cached = self._body_cache.get(key)
+        if cached is not None:
+            return cached
+
+        W, H = WIN_W, WIN_H
+        cx, cy = W / 2, H / 2
+        x0, y0, x1, y1 = cx - pw / 2, cy - ph / 2, cx + pw / 2, cy + ph / 2
+        r = ph / 2
+
+        # Half-res shadow blur + bilinear upscale (~10x faster than full-res GaussianBlur)
+        hw, hh = W // 2, H // 2
+        sh = Image.new("L", (hw, hh), 0)
+        ImageDraw.Draw(sh).rounded_rectangle((x0 * 0.5, (y0 + 4) * 0.5, x1 * 0.5, (y1 + 4) * 0.5),
+                                             radius=r * 0.5, fill=120)
+        sh = sh.filter(ImageFilter.GaussianBlur(3.5)).resize((W, H), Image.BILINEAR)
+        sh_a = np.asarray(sh, dtype=np.uint8)
+        shadow_bgra = np.zeros((H, W, 4), dtype=np.uint8)
+        shadow_bgra[..., 3] = sh_a
+
+        # Supersampled (SS=2) pill body + border on tight crop
+        S = 2
+        pad_px = 6
+        bx0 = max(0, int(math.floor(x0)) - pad_px)
+        by0 = max(0, int(math.floor(y0)) - pad_px)
+        bx1 = min(W, int(math.ceil(x1)) + pad_px)
+        by1 = min(H, int(math.ceil(y1)) + pad_px)
+        cw, ch = bx1 - bx0, by1 - by0
+        big = Image.new("RGBA", (cw * S, ch * S), (0, 0, 0, 0))
+        d = ImageDraw.Draw(big)
+        d.rounded_rectangle(((x0 - bx0) * S, (y0 - by0) * S, (x1 - bx0) * S, (y1 - by0) * S),
+                            radius=r * S, fill=BG + (248,),
+                            outline=(255, 255, 255, border_a), width=int(1.6 * S))
+        if toast_msg:
+            font = FONT_TOAST
+            if S != SS:
+                try:
+                    font = ImageFont.truetype("segoeuib.ttf", 11 * S)
+                except Exception:
+                    font = FONT_TOAST
+            tw = d.textlength(toast_msg, font=font)
+            tx = (cx - bx0) * S - tw / 2
+            ty = (cy - by0) * S - 7 * S
+            d.text((tx, ty), toast_msg, font=font, fill=rgb(toast_col) + (245,))
+        small = big.resize((cw, ch), Image.BILINEAR)
+        body_crop = self._rgba_to_premul_bgra(small)
+
+        body_bgra = np.zeros((H, W, 4), dtype=np.uint8)
+        body_bgra[by0:by1, bx0:bx1] = body_crop
+
+        # Pre-composite shadow + body for the common no-glow case
+        inv_ba = (255.0 - body_bgra[..., 3:4].astype(np.float32)) / 255.0
+        combined_bgra = body_bgra.copy()
+        combined_bgra[..., 3] = np.clip(body_bgra[..., 3] + shadow_bgra[..., 3] * inv_ba[..., 0], 0, 255).astype(np.uint8)
+
+        if len(self._body_cache) >= 64:
+            self._body_cache.pop(next(iter(self._body_cache)))
+        val = (shadow_bgra, body_bgra, inv_ba, combined_bgra)
+        self._body_cache[key] = val
+        return val
+
+    def _get_glow_mask(self, pw: float, ph: float) -> np.ndarray:
+        key = (round(pw, 1), round(ph, 1))
+        cached = self._glow_cache.get(key)
+        if cached is not None:
+            return cached
+
+        W, H = WIN_W, WIN_H
+        cx, cy = W / 2, H / 2
+        x0, y0, x1, y1 = cx - pw / 2, cy - ph / 2, cx + pw / 2, cy + ph / 2
+        r = ph / 2
+        hw, hh = W // 2, H // 2
+        gm = Image.new("L", (hw, hh), 0)
+        ImageDraw.Draw(gm).rounded_rectangle(((x0 - 2) * 0.5, (y0 - 2) * 0.5, (x1 + 2) * 0.5, (y1 + 2) * 0.5),
+                                             radius=(r + 2) * 0.5, fill=210)
+        gm = gm.filter(ImageFilter.GaussianBlur(5.0)).resize((W, H), Image.BILINEAR)
+        mask_f = np.asarray(gm, dtype=np.float32) * (1.0 / 255.0)
+        if len(self._glow_cache) >= 64:
+            self._glow_cache.pop(next(iter(self._glow_cache)))
+        self._glow_cache[key] = mask_f
+        return mask_f
+
+    def compose_bgra(self, now: float) -> np.ndarray:
+        W, H = WIN_W, WIN_H
+        e = self.expand
+        e_c = clamp(e)
+        hv = self.hover
+
+        in_toast = bool(self.toast_msg and (now - self.toast_t < 1.2))
+        target_act_w = 230.0 if in_toast else ACT_W
+
+        pw = max(24.0, lerp(IDLE_W, target_act_w, e) + 14 * hv * (1 - e_c))
+        ph = max(18.0, lerp(IDLE_H, ACT_H, e) + 3 * hv * (1 - e_c))
+        ph *= 1 - min(0.08, abs(self.vel) * 0.02)
+        border_a = int(lerp(120, 235, e_c) + 25 * hv)
+
+        shadow_bgra, body_bgra, inv_ba, combined_bgra = self._get_body_layers(
+            pw, ph, border_a, self.toast_msg if in_toast else "", self.toast_col
+        )
+        out = self._frame_bgra
+
+        if self.glow > 0.01:
+            g_scale = clamp(self.glow)
+            gm_f = self._get_glow_mask(pw, ph) * g_scale
+            gr, gg, gb = rgb(self.glow_col)
+            # Shadow (black) + glow (under pill body)
+            ga = gm_f
+            inv_ga = 1.0 - ga
+            # Under pill body: glow over shadow
+            under_a = ga + (shadow_bgra[..., 3].astype(np.float32) / 255.0) * inv_ga
+            # Pill body over (glow+shadow)
+            ba_f = inv_ba[..., 0]
+            out[..., 0] = np.clip(body_bgra[..., 0] + (gb * ga) * ba_f, 0, 255).astype(np.uint8)
+            out[..., 1] = np.clip(body_bgra[..., 1] + (gg * ga) * ba_f, 0, 255).astype(np.uint8)
+            out[..., 2] = np.clip(body_bgra[..., 2] + (gr * ga) * ba_f, 0, 255).astype(np.uint8)
+            out[..., 3] = np.clip(body_bgra[..., 3] + under_a * 255.0 * ba_f, 0, 255).astype(np.uint8)
+        else:
+            np.copyto(out, combined_bgra)
+
+        if not in_toast:
+            cx, cy = W / 2, H / 2
+            avail = pw / 2 - 15
+            max_h = ph - 10
+            r = BAR_W * 0.5
+            half_w = r
+            bx0, by0 = self._bar_bx0, self._bar_by0
+            bw, bh = self._bar_bw, self._bar_bh
+            xx, yy = self._bar_xx, self._bar_yy
+            is_tx = self.is_transcribing
+            base_col = self.col
+            alpha_scale = lerp(0.8, 1.0, e_c)
+
+            for i in range(NUM_BARS):
+                off = (i - (NUM_BARS - 1) / 2) * BAR_SPACING
+                vis = clamp((avail - abs(off)) / BAR_SPACING + 0.5)
+                if vis <= 0.01:
+                    continue
+                h = min(max(self.bar_h[i], BAR_W), max_h)
+                half_h = h * 0.5
+                bx = cx + off
+                x_min = max(0, int(bx - half_w - 1.5 - bx0))
+                x_max = min(bw, int(bx + half_w + 2.5 - bx0))
+                y_min = max(0, int(cy - half_h - 1.5 - by0))
+                y_max = min(bh, int(cy + half_h + 2.5 - by0))
+                if x_min >= x_max or y_min >= y_max:
+                    continue
+                dx = np.abs(xx[y_min:y_max, x_min:x_max] - bx) - (half_w - r)
+                dy = np.abs(yy[y_min:y_max, x_min:x_max] - cy) - (half_h - r)
+                dist = np.hypot(np.maximum(dx, 0.0), np.maximum(dy, 0.0)) + np.minimum(np.maximum(dx, dy), 0.0) - r
+                cov = np.clip(0.5 - dist, 0.0, 1.0) * (vis * alpha_scale)
+                col = aurora(now * 0.5 - i * 0.045) if is_tx else base_col
+                cr, cg, cb = rgb(col)
+                dst = out[by0 + y_min:by0 + y_max, bx0 + x_min:bx0 + x_max]
+                inv = 1.0 - cov
+                dst[..., 0] = (dst[..., 0] * inv + cb * cov).astype(np.uint8)
+                dst[..., 1] = (dst[..., 1] * inv + cg * cov).astype(np.uint8)
+                dst[..., 2] = (dst[..., 2] * inv + cr * cov).astype(np.uint8)
+                dst[..., 3] = np.minimum(255, dst[..., 3] + (cov * 255.0)).astype(np.uint8)
+
+        return out
+
     def compose(self, now):
         W, H, S = WIN_W, WIN_H, SS
         e = self.expand
