@@ -41,7 +41,7 @@ WshShell.Run """{python_exe}"" ""{script_path}""", 0, False
 
     print("\n[SUCCESS] Whistle Flow is permanently configured!")
     print("Whistle Flow will now start automatically in the background on every Windows boot.")
-    print("Hotkey: Ctrl + Space (Hold to talk, or tap to lock handsfree).")
+    print("Hotkeys: [Win + H] Wake Mode ('start dictating') | [Ctrl + Space] Push-to-Talk.")
 
 if __name__ == "__main__":
     setup_permanent_autostart()

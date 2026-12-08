@@ -127,19 +127,6 @@ class TestWhistleFlowSmoke(unittest.TestCase):
             cfg["engine"] = orig_engine
             save_config(cfg)
 
-    def test_phonon_client_framing(self):
-        """Verify PhononStreamClient queues float32 audio chunks in raw bytes format."""
-        from whisper_flow import PhononStreamClient
-        client = PhononStreamClient(port=8999)
-        client.is_active = True
-        audio = np.ones(160, dtype=np.float32) * 0.5
-        client.send_audio_chunk(audio)
-        self.assertEqual(client._send_queue.qsize(), 1)
-        raw_bytes = client._send_queue.get_nowait()
-        self.assertEqual(len(raw_bytes), 160 * 4)
-        client.abort()
-        self.assertFalse(client.is_active)
-
     def test_live_text_rendering(self):
         """Verify PIL renders live text preview and font metrics without error."""
         from PIL import Image, ImageDraw, ImageFont

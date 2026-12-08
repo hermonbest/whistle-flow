@@ -1,18 +1,21 @@
 import os
 import sys
+import io
 import math
+import re
 import time
+import wave
 import queue
 import json
 import argparse
 import logging
+import faulthandler
 import threading
 import subprocess
 import ctypes
-import urllib.request
+import winsound
 from ctypes import wintypes
 from pathlib import Path
-from websockets.sync.client import connect as ws_sync_connect
 
 LOG_FILE = Path(__file__).resolve().parent / "whisper_flow.log"
 logging.basicConfig(
@@ -26,6 +29,27 @@ logging.basicConfig(
 )
 logger = logging.getLogger("whistle_flow")
 logger.info("Whistle Flow engine initialized.")
+
+CRASH_LOG_FILE = Path(__file__).resolve().parent / "whisper_flow_crash.log"
+try:
+    _crash_fh = open(CRASH_LOG_FILE, "a", encoding="utf-8")
+    faulthandler.enable(file=_crash_fh, all_threads=True)
+except Exception:
+    pass
+
+
+def _log_unhandled_exception(exc_type, exc_value, exc_tb):
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+        return
+    logger.critical("Unhandled exception", exc_info=(exc_type, exc_value, exc_tb))
+
+
+sys.excepthook = _log_unhandled_exception
+if hasattr(threading, "excepthook"):
+    threading.excepthook = lambda args: _log_unhandled_exception(args.exc_type, args.exc_value, args.exc_traceback)
+
+_sd_lock = threading.Lock()
 
 import numpy as np
 import sounddevice as sd
@@ -92,6 +116,143 @@ user32.UpdateLayeredWindow.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.
                                        ctypes.POINTER(wintypes.POINT), wintypes.DWORD,
                                        ctypes.POINTER(BLENDFUNCTION), wintypes.DWORD]
 user32.UpdateLayeredWindow.restype = wintypes.BOOL
+
+user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+user32.CallNextHookEx.restype = ctypes.c_ssize_t
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD]
+user32.SetWindowsHookExW.restype = ctypes.c_void_p
+user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), ctypes.c_void_p, wintypes.UINT, wintypes.UINT]
+user32.GetMessageW.restype = wintypes.BOOL
+user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostThreadMessageW.restype = wintypes.BOOL
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+
+WH_KEYBOARD_LL = 13
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+WM_SYSKEYDOWN = 0x0104
+WM_SYSKEYUP = 0x0105
+WM_QUIT = 0x0012
+VK_LWIN = 0x5B
+VK_RWIN = 0x5C
+VK_H = 0x48
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wintypes.DWORD),
+        ("scanCode", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+    ]
+
+
+class WinHotKeyHook:
+    """Low-level Windows keyboard hook that intercepts and suppresses Win+H."""
+
+    def __init__(self, on_win_h, on_win_h_up=None):
+        self.on_win_h = on_win_h
+        self.on_win_h_up = on_win_h_up
+        self._hook_id = None
+        self._thread = None
+        self._thread_id = None
+        self._proc = None
+        self._win_down = False
+        self._h_suppressed = False
+        self._stop_requested = False
+
+    def handle_key_event(self, msg: int, vk_code: int, win_key_state: bool | None = None) -> bool:
+        """Return True if the event should be suppressed (Win+H)."""
+        if vk_code in (VK_LWIN, VK_RWIN):
+            if msg in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                self._win_down = True
+            elif msg in (WM_KEYUP, WM_SYSKEYUP):
+                self._win_down = False
+                if self._h_suppressed:
+                    self._h_suppressed = False
+                    if self.on_win_h_up:
+                        try:
+                            self.on_win_h_up()
+                        except Exception as e:
+                            logger.error(f"Win+H release callback error: {e}")
+            return False
+
+        is_win = self._win_down if win_key_state is None else (win_key_state or False)
+        if win_key_state is False:
+            self._win_down = False
+        if vk_code == VK_H:
+            if msg in (WM_KEYDOWN, WM_SYSKEYDOWN) and is_win:
+                if not self._h_suppressed:
+                    self._h_suppressed = True
+                    try:
+                        self.on_win_h()
+                    except Exception as e:
+                        logger.error(f"Win+H callback error: {e}")
+                return True
+            if msg in (WM_KEYUP, WM_SYSKEYUP) and self._h_suppressed:
+                self._h_suppressed = False
+                if self.on_win_h_up:
+                    try:
+                        self.on_win_h_up()
+                    except Exception as e:
+                        logger.error(f"Win+H release callback error: {e}")
+                return True
+        return False
+
+    def start(self):
+        if self._thread is not None:
+            return
+        self._stop_requested = False
+
+        def _pump():
+            self._thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
+            if self._stop_requested:
+                return
+            hook_cb_type = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+            def _ll_proc(n_code, w_param, l_param):
+                if n_code >= 0 and l_param:
+                    kb = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                    win_state = bool(
+                        (user32.GetAsyncKeyState(VK_LWIN) & 0x8000)
+                        or (user32.GetAsyncKeyState(VK_RWIN) & 0x8000)
+                    )
+                    if self.handle_key_event(int(w_param), int(kb.vkCode), win_key_state=win_state):
+                        if int(w_param) in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                            # Inject harmless VK_NONAME keyup so Windows does not open Start Menu on Win release
+                            user32.keybd_event(0xFC, 0, 0x0002, 0)
+                        return 1
+                return user32.CallNextHookEx(self._hook_id, n_code, w_param, l_param)
+
+            self._proc = hook_cb_type(_ll_proc)
+            self._hook_id = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc, None, 0)
+            if not self._hook_id:
+                logger.warning("Failed to install Win+H low-level keyboard hook.")
+                return
+            msg = wintypes.MSG()
+            while not self._stop_requested and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                pass
+            if self._hook_id:
+                user32.UnhookWindowsHookEx(self._hook_id)
+                self._hook_id = None
+
+        self._thread = threading.Thread(target=_pump, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop_requested = True
+        if self._thread_id:
+            try:
+                user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+            except Exception:
+                pass
+        self._thread = None
+        self._thread_id = None
+
 
 GWL_EXSTYLE = -20
 WS_EX_TOPMOST = 0x00000008
@@ -193,7 +354,7 @@ class AudioMuter:
 
 
 def play_click(kind: str = "start"):
-    """Plays a soft, pleasant tactile click via sounddevice instead of harsh winsound motherboard beeps."""
+    """Plays a soft tactile click via in-memory WAV + winsound (avoids PortAudio thread contention)."""
     def _run():
         try:
             if kind == "start":
@@ -205,9 +366,14 @@ def play_click(kind: str = "start"):
 
             t = np.linspace(0, duration, int(SAMPLE_RATE * duration), endpoint=False)
             decay = np.exp(-t * 220)
-            wave = (np.sin(2 * np.pi * freq * t) * decay * volume).astype(np.float32)
-            sd.play(wave, samplerate=SAMPLE_RATE)
-            sd.wait()
+            samples = (np.sin(2 * np.pi * freq * t) * decay * volume * 32767.0).astype(np.int16)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(SAMPLE_RATE)
+                wf.writeframes(samples.tobytes())
+            winsound.PlaySound(buf.getvalue(), winsound.SND_MEMORY | winsound.SND_NODEFAULT)
         except Exception:
             pass
 
@@ -234,6 +400,128 @@ def trim_silence(audio: np.ndarray, sample_rate: int = 16000, threshold_db: floa
     return audio[start_idx:end_idx]
 
 
+WAKE_PHRASE = "start dictating"
+WAKE_PHRASE_VARIANTS = (
+    "start dictating",
+    "started dictating",
+    "starting dictating",
+    "start dictation",
+)
+WAKE_SPEECH_DB = -38.0
+WAKE_WINDOW_SEC = 2.5
+WAKE_INACTIVITY_SEC = 60.0
+
+
+def is_wake_timed_out(last_activity_t: float, now: float, timeout_sec: float = WAKE_INACTIVITY_SEC) -> bool:
+    """Return True when always-listening mode has been idle for at least timeout_sec."""
+    return (now - last_activity_t) >= timeout_sec
+
+
+def audio_rms_db(audio: np.ndarray) -> float:
+    """Return RMS energy in dBFS for a float32 audio array."""
+    if len(audio) == 0:
+        return -180.0
+    rms = float(np.sqrt(np.mean(audio ** 2)))
+    return 20.0 * math.log10(rms + 1e-9)
+
+
+def normalize_wake_text(text: str) -> str:
+    """Lowercase and strip punctuation for reliable wake phrase matching."""
+    cleaned = re.sub(r"[^a-z0-9\s]+", " ", (text or "").lower())
+    return " ".join(cleaned.split())
+
+
+def contains_wake_phrase(text: str, phrase: str = WAKE_PHRASE) -> bool:
+    """Return True when the normalized transcription contains the wake phrase or a close variant."""
+    norm_text = normalize_wake_text(text)
+    if not norm_text:
+        return False
+    if phrase != WAKE_PHRASE:
+        norm_phrase = normalize_wake_text(phrase)
+        return bool(norm_phrase and norm_phrase in norm_text)
+    return any(variant in norm_text for variant in WAKE_PHRASE_VARIANTS)
+
+
+class AudioRingBuffer:
+    """Thread-safe fixed-capacity float32 rolling audio buffer."""
+
+    def __init__(self, capacity_samples: int):
+        self.capacity = int(capacity_samples)
+        self._buf = np.zeros(0, dtype=np.float32)
+        self._lock = threading.Lock()
+
+    def append(self, chunk: np.ndarray):
+        flat = np.asarray(chunk, dtype=np.float32).flatten()
+        if len(flat) == 0:
+            return
+        with self._lock:
+            if len(flat) >= self.capacity:
+                self._buf = flat[-self.capacity :].copy()
+            else:
+                combined = np.concatenate((self._buf, flat))
+                if len(combined) > self.capacity:
+                    combined = combined[-self.capacity :]
+                self._buf = combined
+
+    def get_audio(self) -> np.ndarray:
+        with self._lock:
+            return self._buf.copy()
+
+    def clear(self):
+        with self._lock:
+            self._buf = np.zeros(0, dtype=np.float32)
+
+
+class SilenceEndpointer:
+    """Detects speech onset followed by sustained silence to auto-stop hands-free dictation."""
+
+    def __init__(
+        self,
+        speech_db: float = -35.0,
+        silence_sec: float = 2.0,
+        no_speech_timeout_sec: float = 8.0,
+        max_duration_sec: float = 60.0,
+    ):
+        self.speech_db = speech_db
+        self.silence_sec = silence_sec
+        self.no_speech_timeout_sec = no_speech_timeout_sec
+        self.max_duration_sec = max_duration_sec
+        self.started_t = None
+        self.speech_started = False
+        self.silence_since_t = None
+        self.triggered = False
+
+    def reset(self, now: float | None = None):
+        self.started_t = time.perf_counter() if now is None else now
+        self.speech_started = False
+        self.silence_since_t = None
+        self.triggered = False
+
+    def update(self, rms_db: float, now: float | None = None) -> str | None:
+        if self.triggered:
+            return None
+        t = time.perf_counter() if now is None else now
+        if self.started_t is None:
+            self.started_t = t
+        if (t - self.started_t) >= self.max_duration_sec:
+            self.triggered = True
+            return "stop" if self.speech_started else "timeout"
+        if rms_db > self.speech_db:
+            self.speech_started = True
+            self.silence_since_t = None
+            return None
+        if self.speech_started:
+            if self.silence_since_t is None:
+                self.silence_since_t = t
+            elif (t - self.silence_since_t) >= self.silence_sec:
+                self.triggered = True
+                return "stop"
+        elif (t - self.started_t) >= self.no_speech_timeout_sec:
+            self.triggered = True
+            return "timeout"
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Push-to-Talk State Controller
 # ---------------------------------------------------------------------------
@@ -255,7 +543,9 @@ class PttController:
             if not self.is_recording:
                 self.is_recording = True
                 self.is_locked = False
-                self.on_start()
+                if self.on_start() is False:
+                    self.is_recording = False
+                    self.is_locked = False
 
     def on_release(self):
         with self.lock:
@@ -281,7 +571,9 @@ class PttController:
             if not self.is_recording:
                 self.is_recording = True
                 self.is_locked = True
-                self.on_start()
+                if self.on_start() is False:
+                    self.is_recording = False
+                    self.is_locked = False
             else:
                 self.is_recording = False
                 self.is_locked = False
@@ -294,17 +586,13 @@ class PttController:
 
 
 # ---------------------------------------------------------------------------
-# Configuration & Phonon Engine Plumbing
+# Configuration & Cactus Whistle Wake Engine
 # ---------------------------------------------------------------------------
 CONFIG_FILE = Path(__file__).resolve().parent / "config.json"
 
 
 def load_config() -> dict:
-    cfg = {
-        "engine": "whisper",
-        "phonon_port": 8000,
-        "phonon_model": "phonon-2",
-    }
+    cfg = {"engine": "whisper"}
     if CONFIG_FILE.exists():
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -322,193 +610,31 @@ def save_config(cfg: dict):
         logger.warning(f"Error saving config: {e}")
 
 
-class PhononServerManager:
-    """Manages the background 'fermion serve phonon-2' daemon on localhost."""
+class CactusWhistleEngine:
+    """16.9 MB on-device Cactus Whistle engine with keyword biasing for wake detection."""
 
-    def __init__(self, port: int = 8000, model: str = "phonon-2"):
-        self.port = port
-        self.model = model
-        self.process = None
+    def __init__(self, keywords=None):
+        self.keywords = list(keywords) if keywords else [WAKE_PHRASE]
+        self.model = None
         self._lock = threading.Lock()
 
-    def is_running(self) -> bool:
-        try:
-            req = urllib.request.Request(f"http://127.0.0.1:{self.port}/health")
-            with urllib.request.urlopen(req, timeout=1.0) as res:
-                if res.status == 200:
-                    data = json.loads(res.read().decode())
-                    return data.get("status") == "ok"
-        except Exception:
-            return False
-        return False
-
-    def ensure_server(self, timeout: float = 12.0) -> bool:
+    def load(self):
         with self._lock:
-            if self.is_running():
-                return True
-            logger.info(f"Phonon server not detected on port {self.port}. Starting background daemon...")
-            try:
-                CREATE_NO_WINDOW = 0x08000000
-                cmd = [
-                    sys.executable,
-                    "-c",
-                    "import sys, fermion.cli; sys.exit(fermion.cli.main())",
-                    "serve",
-                    self.model,
-                    "--port",
-                    str(self.port),
-                ]
-                self.process = subprocess.Popen(
-                    cmd,
-                    creationflags=CREATE_NO_WINDOW,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                t0 = time.perf_counter()
-                while time.perf_counter() - t0 < timeout:
-                    time.sleep(0.3)
-                    if self.is_running():
-                        logger.info(f"Phonon daemon online in {(time.perf_counter() - t0):.1f}s.")
-                        return True
-                    if self.process.poll() is not None:
-                        logger.error(f"Phonon daemon exited early: {self.process.returncode}")
-                        return False
-            except Exception as e:
-                logger.error(f"Failed to start Phonon daemon: {e}")
-                return False
-            return False
+            if self.model is not None:
+                return
+            import cactus
+            self.model = cactus.Whistle()
 
-    def stop(self):
+    def transcribe(self, audio: np.ndarray, language: str = "en") -> str:
+        if self.model is None:
+            self.load()
         with self._lock:
-            if self.process and self.process.poll() is None:
-                try:
-                    self.process.terminate()
-                    self.process.wait(timeout=2.0)
-                    logger.info("Phonon server process stopped.")
-                except Exception:
-                    pass
-                self.process = None
-
-
-class PhononStreamClient:
-    """Streams live 16kHz float32 audio over WebSocket to Phonon-2 (/v1/audio/stream)."""
-
-    def __init__(self, port: int = 8000):
-        self.port = port
-        self.ws = None
-        self.is_active = False
-        self.done_event = threading.Event()
-        self.final_text = ""
-        self.on_partial_cb = None
-        self.on_done_cb = None
-        self._thread = None
-        self._send_queue = queue.Queue()
-
-    def start_stream(self, on_partial=None, on_done=None):
-        self.abort()
-        self.is_active = True
-        self.done_event.clear()
-        self.final_text = ""
-        self.on_partial_cb = on_partial
-        self.on_done_cb = on_done
-        while not self._send_queue.empty():
-            try:
-                self._send_queue.get_nowait()
-            except Exception:
-                break
-
-        ready_event = threading.Event()
-
-        def _worker():
-            uri = f"ws://127.0.0.1:{self.port}/v1/audio/stream"
-            try:
-                with ws_sync_connect(uri, ping_interval=20, ping_timeout=20) as ws:
-                    self.ws = ws
-                    # Send stream configuration handshake
-                    ws.send(json.dumps({"sample_rate": 16000, "format": "pcm_f32le"}))
-                    ready_event.set()
-
-                    # Start dedicated receiver thread
-                    def _receiver():
-                        try:
-                            for msg in ws:
-                                data = json.loads(msg)
-                                mtype = data.get("type")
-                                if mtype == "partial":
-                                    txt = data.get("text", "")
-                                    if self.on_partial_cb:
-                                        self.on_partial_cb(txt)
-                                elif mtype == "done":
-                                    self.final_text = data.get("text", "").strip()
-                                    if self.on_done_cb:
-                                        self.on_done_cb(self.final_text)
-                                    self.done_event.set()
-                                    break
-                                elif mtype == "error":
-                                    logger.warning(f"Phonon server error: {data.get('message')}")
-                                    self.done_event.set()
-                                    break
-                        except Exception:
-                            pass
-                        finally:
-                            self.done_event.set()
-
-                    rec_thread = threading.Thread(target=_receiver, daemon=True)
-                    rec_thread.start()
-
-                    # Main sender loop
-                    while self.is_active:
-                        try:
-                            item = self._send_queue.get(timeout=0.2)
-                        except queue.Empty:
-                            continue
-                        if item is None:  # Stop signal
-                            try:
-                                ws.send(json.dumps({"type": "end"}))
-                            except Exception:
-                                pass
-                            break
-                        try:
-                            ws.send(item)
-                        except Exception as e:
-                            logger.warning(f"Error sending audio frame: {e}")
-                            break
-
-                    self.done_event.wait(timeout=2.0)
-            except Exception as e:
-                logger.warning(f"Phonon WebSocket connect notice: {e}")
-            finally:
-                self.is_active = False
-                self.done_event.set()
-                ready_event.set()
-                self.ws = None
-
-        self._thread = threading.Thread(target=_worker, daemon=True)
-        self._thread.start()
-        ready_event.wait(timeout=1.5)
-
-    def send_audio_chunk(self, chunk: np.ndarray):
-        if not self.is_active:
-            return
-        audio_bytes = chunk.astype(np.float32).tobytes()
-        self._send_queue.put(audio_bytes)
-
-    def stop_and_wait(self, timeout: float = 2.0) -> str:
-        if self.is_active:
-            self._send_queue.put(None)
-            self.done_event.wait(timeout=timeout)
-        self.abort()
-        return self.final_text
-
-    def abort(self):
-        self.is_active = False
-        self.done_event.set()
-        if self.ws:
-            try:
-                self.ws.close()
-            except Exception:
-                pass
-            self.ws = None
+            res = self.model.transcribe(
+                audio.astype(np.float32, copy=False),
+                language=language,
+                keywords=self.keywords,
+            )
+            return (res.get("text") or "").strip()
 
 
 # ---------------------------------------------------------------------------
@@ -576,21 +702,14 @@ def rgb(c):
 
 
 class WisprPillApp:
-    def __init__(self, engine_override=None, phonon_port=None):
+    def __init__(self):
         self.root = tk.Tk()
         self.root.title("Whistle Flow")
 
         self.config = load_config()
-        self.engine = engine_override or self.config.get("engine", "whisper")
-        self.phonon_port = phonon_port or self.config.get("phonon_port", 8000)
-        self.phonon_model = self.config.get("phonon_model", "phonon-2")
+        self.whistle_engine = CactusWhistleEngine(keywords=[WAKE_PHRASE])
 
-        self.phonon_server = PhononServerManager(port=self.phonon_port, model=self.phonon_model)
-        self.phonon_client = PhononStreamClient(port=self.phonon_port)
-
-        self.live_text = ""
-        self.toast_msg = "PHONON 2 READY" if self.engine == "phonon" else "WHISPER READY"
-        self.toast_col = VIOLET if self.engine == "phonon" else CYAN
+        self.toast_msg, self.toast_col = "WHISTLE FLOW READY", CYAN
         self.toast_t = time.perf_counter()
 
         sw = self.root.winfo_screenwidth()
@@ -619,6 +738,25 @@ class WisprPillApp:
         self.done_t = None  # perf_counter timestamp of last successful paste
         self.model = None
         self.audio_muter = AudioMuter()
+        self.wake_mode = False
+        self.wake_dictating = False
+        self.wake_last_activity_t = 0.0
+        self.wake_hook = None
+        self.wake_ring = AudioRingBuffer(int(SAMPLE_RATE * WAKE_WINDOW_SEC))
+        self.wake_stream = None
+        self._wake_stop_event = threading.Event()
+        self._wake_thread = None
+        self._echo_guard_until = 0.0
+        self._state_lock = threading.RLock()
+        self._whisper_lock = threading.Lock()
+        self._pending_win_h_down = False
+        self._pending_win_h_up = False
+        self._win_h_down = False
+        self._win_h_press_t = 0.0
+        self._win_h_ptt_started = False
+        self._pending_wake_detected = False
+        self._pending_wake_stop = None
+        self.endpointer = SilenceEndpointer()
 
         # PTT Controller (<kbd>Ctrl + Space</kbd>)
         self.ptt = PttController(on_start=self.start_recording, on_stop=self.stop_and_paste)
@@ -642,22 +780,19 @@ class WisprPillApp:
 
         self.setup_controls()
 
-        # Warm up faster-whisper in background thread
+        # Warm up faster-whisper and Cactus Whistle in background threads
         threading.Thread(target=self.warmup, daemon=True).start()
-
-        # If starting in phonon mode, warm up phonon daemon in background thread
-        if self.engine == "phonon":
-            threading.Thread(target=self.phonon_server.ensure_server, daemon=True).start()
+        threading.Thread(target=self._warmup_whistle, daemon=True).start()
 
         self.track_focus()
         self.tick()
 
-        banner_engine = f"{self.engine.upper()} ({'Live Streaming' if self.engine == 'phonon' else 'Batch INT8'})"
         print("\n" + "=" * 62)
         print("  [WHISTLE FLOW DICTATION PILL IS RUNNING]")
-        print(f"  * Active Engine : {banner_engine}")
-        print("  * Dictate       : Hold [Ctrl + Space] to talk, release to paste")
-        print("  * Switch Engine : [Ctrl + Shift + Space] or double-click the pill")
+        print("  * Wake Engine   : Cactus Whistle (16.9 MB)")
+        print("  * Dictate Engine: Faster-Whisper (tiny.en INT8)")
+        print("  * Dictate       : Hold [Win + H] to talk, release to paste")
+        print("  * Wake Mode     : Tap [Win + H], then say 'start dictating'")
         print("  * Screen Pill   : Floating pill is active at the bottom of your screen")
         print("=" * 62 + "\n", flush=True)
         play_click("start")
@@ -667,67 +802,182 @@ class WisprPillApp:
         self.root.bind("<Button-1>", self.on_press)
         self.root.bind("<B1-Motion>", self.on_drag)
         self.root.bind("<ButtonRelease-1>", self.on_release)
-        self.root.bind("<Double-Button-1>", lambda e: self.toggle_engine())
         self.root.bind("<Button-3>", lambda e: self.on_close())
-
-        # Primary Push-To-Talk: Ctrl + Space
-        self.space_down = False
-
-        def on_key_event(e):
-            if e.name == "space":
-                if e.event_type == "down":
-                    if keyboard.is_pressed("ctrl") and not self.space_down:
-                        if keyboard.is_pressed("shift"):
-                            # Ctrl + Shift + Space: Toggle between Whisper and Phonon
-                            self.toggle_engine()
-                            return
-                        self.space_down = True
-                        self.ptt.on_press()
-                elif e.event_type == "up":
-                    if self.space_down:
-                        self.space_down = False
-                        self.ptt.on_release()
-            elif e.name == "f9" and e.event_type == "down":
-                self.toggle_engine()
-            elif self.space_down and e.event_type == "up" and ("ctrl" in e.name or "control" in e.name):
-                # Also trigger release if Ctrl is released before Space during PTT
-                self.space_down = False
-                self.ptt.on_release()
-
-        keyboard.hook(on_key_event)
 
         # Fallback hotkeys
         keyboard.add_hotkey("f8", self.ptt.toggle, suppress=False)
-        keyboard.add_hotkey("ctrl+shift+e", self.toggle_engine, suppress=False)
         keyboard.add_hotkey("esc", self.cancel, suppress=False)
 
-    def toggle_engine(self):
-        if self.engine == "whisper":
-            self.engine = "phonon"
-            self.toast_msg = "PHONON 2 (STREAM)"
-            self.toast_col = VIOLET
-            threading.Thread(target=self.phonon_server.ensure_server, daemon=True).start()
-        else:
-            self.engine = "whisper"
-            self.toast_msg = "WHISPER (INT8)"
-            self.toast_col = CYAN
-        self.config["engine"] = self.engine
-        save_config(self.config)
-        self.toast_t = time.perf_counter()
-        play_click("start")
-        logger.info(f"Active engine switched to: {self.engine.upper()}")
+        # Low-level Win+H hook: tap to toggle wake mode, hold to push-to-talk
+        self.wake_hook = WinHotKeyHook(
+            on_win_h=self._request_win_h_down,
+            on_win_h_up=self._request_win_h_up,
+        )
+        self.wake_hook.start()
+
+    def _request_win_h_down(self):
+        self._pending_win_h_down = True
+
+    def _request_win_h_up(self):
+        self._pending_win_h_up = True
+
+    def set_wake_mode(self, enabled: bool, reason: str = ""):
+        with self._state_lock:
+            if self.wake_mode == enabled:
+                if enabled:
+                    self.wake_last_activity_t = time.perf_counter()
+                return
+            if not enabled and self.is_recording:
+                self.cancel()
+            if enabled and self.ptt.is_recording:
+                return
+            self.wake_mode = enabled
+            if enabled:
+                self.wake_last_activity_t = time.perf_counter()
+                self.wake_ring.clear()
+                self._start_wake_listener()
+                self.toast_msg = "LISTENING..."
+                self.toast_col = CYAN
+                self.toast_t = time.perf_counter()
+                self.play_sound("start")
+                logger.info("Always-listening wake mode enabled (Win+H).")
+            else:
+                self.wake_dictating = False
+                self._stop_wake_listener()
+                self.toast_msg = reason or "WAKE MODE OFF"
+                self.toast_col = IDLE_COL
+                self.toast_t = time.perf_counter()
+                self.play_sound("cancel")
+                logger.info(f"Always-listening wake mode disabled. {reason}".strip())
+
+    def toggle_wake_mode(self):
+        self.set_wake_mode(not self.wake_mode)
+
+    @property
+    def is_recording(self) -> bool:
+        return self.ptt.is_recording or self.wake_dictating
+
+    def _start_wake_listener(self):
+        self._wake_stop_event.clear()
+        if self.wake_stream is None:
+            def wake_cb(indata, frames, time_info, status):
+                if self.is_recording:
+                    self._push_recording_chunk(indata)
+                    return
+                if not self.wake_mode or self.is_transcribing:
+                    return
+                if time.perf_counter() < self._echo_guard_until:
+                    return
+                self.wake_ring.append(indata)
+
+            try:
+                with _sd_lock:
+                    self.wake_stream = sd.InputStream(
+                        samplerate=SAMPLE_RATE, channels=1, dtype="float32", callback=wake_cb
+                    )
+                    self.wake_stream.start()
+            except Exception as e:
+                logger.error(f"Failed to start wake audio stream: {e}")
+                self.wake_stream = None
+
+        if self._wake_thread is None or not self._wake_thread.is_alive():
+            self._wake_thread = threading.Thread(target=self._wake_worker, daemon=True)
+            self._wake_thread.start()
+
+    def _stop_wake_listener(self):
+        self._wake_stop_event.set()
+        with _sd_lock:
+            if self.wake_stream is not None:
+                try:
+                    self.wake_stream.stop()
+                    self.wake_stream.close()
+                except Exception:
+                    pass
+                self.wake_stream = None
+        if self._wake_thread is not None and self._wake_thread.is_alive() and threading.current_thread() is not self._wake_thread:
+            self._wake_thread.join(timeout=0.5)
+        self.wake_ring.clear()
+
+    def _wake_worker(self):
+        last_infer_t = 0.0
+        while not self._wake_stop_event.is_set() and self.wake_mode:
+            now = time.perf_counter()
+            if (
+                self.ptt.is_recording
+                or self.wake_dictating
+                or self.is_transcribing
+                or (self.whistle_engine.model is None and self.model is None)
+                or now < self._echo_guard_until
+                or (now - last_infer_t) < 0.55
+            ):
+                self._wake_stop_event.wait(0.15)
+                continue
+
+            audio = self.wake_ring.get_audio()
+            db = audio_rms_db(audio)
+            if len(audio) < int(SAMPLE_RATE * 0.8) or db <= WAKE_SPEECH_DB:
+                self._wake_stop_event.wait(0.15)
+                continue
+
+            last_infer_t = now
+            try:
+                if self.whistle_engine.model is not None:
+                    text = self.whistle_engine.transcribe(audio, language="en")
+                else:
+                    with self._whisper_lock:
+                        segments, _ = self.model.transcribe(
+                            audio,
+                            language="en",
+                            beam_size=1,
+                            vad_filter=True,
+                            condition_on_previous_text=False,
+                            no_speech_threshold=0.6,
+                            initial_prompt="start dictating",
+                        )
+                        text = " ".join(s.text.strip() for s in segments if s.text).strip()
+                if text:
+                    logger.info(f"Wake heard ({db:.1f} dB): '{text}'")
+                if text and contains_wake_phrase(text):
+                    logger.info(f"Wake phrase detected in: '{text}'")
+                    self.wake_ring.clear()
+                    self._pending_wake_detected = True
+                    self._wake_stop_event.wait(1.0)
+            except Exception as e:
+                logger.warning(f"Wake detector transcribe error: {e}")
+                self._wake_stop_event.wait(0.3)
+
+    def on_wake_detected(self):
+        """Called on Tk main thread when 'start dictating' is detected."""
+        with self._state_lock:
+            if not self.wake_mode or self.ptt.is_recording or self.wake_dictating or self.is_transcribing:
+                return
+            self.wake_last_activity_t = time.perf_counter()
+            self.endpointer.reset()
+            self._echo_guard_until = time.perf_counter() + 0.35
+            self.wake_dictating = True
+            if self.start_recording(from_wake=True) is False:
+                self.wake_dictating = False
+
+    def stop_wake_dictation(self, reason: str = "stop"):
+        with self._state_lock:
+            if not self.wake_dictating:
+                return
+            if reason == "timeout":
+                logger.info("Wake dictation timed out waiting for speech.")
+                self.cancel()
+                self.wake_last_activity_t = time.perf_counter()
+                return
+            logger.info("Wake dictation silence detected -> stopping and pasting.")
+            self.wake_dictating = False
+            self.stop_and_paste()
 
     def on_close(self):
-        try:
-            self.phonon_server.stop()
-        except Exception:
-            pass
+        logger.info("Whistle Flow closing (on_close).")
+        self._stop_wake_listener()
+        if self.wake_hook:
+            self.wake_hook.stop()
         self.root.destroy()
         sys.exit(0)
-
-    def on_phonon_partial(self, text: str):
-        if self.ptt.is_recording:
-            self.live_text = text.strip()
 
     def on_press(self, e):
         self.press_xy = (e.x_root, e.y_root)
@@ -745,22 +995,38 @@ class WisprPillApp:
     def on_release(self, e):
         self.dragging = False
         if not self.dragged:
-            self.ptt.toggle()
+            if self.wake_dictating:
+                self.stop_wake_dictation("stop")
+            else:
+                self.ptt.toggle()
 
     # ------------------------------------------------------------------ STT / audio
+    def _warmup_whistle(self):
+        try:
+            t0 = time.perf_counter()
+            self.whistle_engine.load()
+            self.whistle_engine.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language="en")
+            logger.info(f"Cactus Whistle loaded and warmed up in {(time.perf_counter() - t0)*1000:.1f}ms.")
+        except Exception as e:
+            logger.error(f"Cactus Whistle load error: {e}")
+
     def warmup(self):
         try:
             t0 = time.perf_counter()
-            self.model = WhisperModel("tiny.en", device="cpu", compute_type="int8", local_files_only=True)
-            segments, _ = self.model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language="en", beam_size=1)
-            list(segments)
+            model = WhisperModel("tiny.en", device="cpu", compute_type="int8", local_files_only=True)
+            with self._whisper_lock:
+                segments, _ = model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language="en", beam_size=1)
+                list(segments)
+            self.model = model
             logger.info(f"Faster-Whisper INT8 model loaded and warmed up in {(time.perf_counter() - t0)*1000:.1f}ms.")
         except Exception as e:
             logger.warning(f"Faster-Whisper local load notice: {e}. Trying default loader...")
             try:
-                self.model = WhisperModel("tiny.en", device="cpu", compute_type="int8")
-                segments, _ = self.model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language="en", beam_size=1)
-                list(segments)
+                model = WhisperModel("tiny.en", device="cpu", compute_type="int8")
+                with self._whisper_lock:
+                    segments, _ = model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language="en", beam_size=1)
+                    list(segments)
+                self.model = model
                 logger.info("Faster-Whisper INT8 model loaded successfully.")
             except Exception as e2:
                 logger.error(f"Faster-Whisper load error: {e2}")
@@ -774,91 +1040,104 @@ class WisprPillApp:
         self.root.after(500, self.track_focus)
 
     def play_sound(self, kind: str = "start"):
+        self._echo_guard_until = time.perf_counter() + 0.35
         play_click(kind)
 
-    def start_recording(self):
-        if self.is_transcribing:
-            return
-        self.done_t = None
-        self.live_text = ""
-        self.audio_muter.mute_others()
-        self.play_sound("start")
-        logger.info(f"Recording started. Active engine: {self.engine.upper()}")
+    def _push_recording_chunk(self, indata: np.ndarray):
+        flat = indata.flatten().copy()
+        self.audio_queue.put(flat)
 
-        # Clear audio queue
-        while not self.audio_queue.empty():
-            self.audio_queue.get_nowait()
+        db = audio_rms_db(indata)
+        self.level_raw = clamp((db + 52.0) / 38.0)
 
-        if self.engine == "phonon":
-            if not self.phonon_server.is_running():
-                threading.Thread(target=self.phonon_server.ensure_server, daemon=True).start()
-            self.phonon_client.start_stream(on_partial=self.on_phonon_partial)
+        if self.wake_dictating and time.perf_counter() >= self._echo_guard_until:
+            action = self.endpointer.update(db)
+            if action:
+                self._pending_wake_stop = action
 
-        # Audio capture callback
-        def audio_cb(indata, frames, time_info, status):
-            if self.ptt.is_recording:
-                flat = indata.flatten().copy()
-                self.audio_queue.put(flat)
-                if self.engine == "phonon":
-                    self.phonon_client.send_audio_chunk(flat)
+    def start_recording(self, from_wake: bool = False):
+        with self._state_lock:
+            if self.is_transcribing or (not from_wake and self.wake_dictating):
+                return False
+            self.done_t = None
+            if self.wake_dictating:
+                self.endpointer.reset()
+            self._pending_wake_stop = None
+            self.audio_muter.mute_others()
+            self.play_sound("start")
+            logger.info("Recording started (Whisper INT8).")
 
-                # Measure volume for live waveform
-                rms = float(np.sqrt(np.mean(indata ** 2)))
-                db = 20.0 * math.log10(rms + 1e-9)
-                self.level_raw = clamp((db + 52.0) / 38.0)
-
-        self.stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", callback=audio_cb)
-        self.stream.start()
-
-    def _close_stream(self):
-        if self.stream:
-            try:
-                self.stream.stop()
-                self.stream.close()
-            except Exception:
-                pass
-            self.stream = None
-
-    def cancel(self):
-        if self.ptt.is_recording:
-            self.ptt.cancel()
-            self.level_raw = 0.0
-            self._close_stream()
-            if self.engine == "phonon":
-                self.phonon_client.abort()
-            self.live_text = ""
-            self.audio_muter.unmute_all()
+            # Clear audio queue
             while not self.audio_queue.empty():
                 self.audio_queue.get_nowait()
-            self.play_sound("cancel")
-            logger.info("Recording cancelled by user.")
+
+            # Reuse open wake stream when always-listening is active to avoid duplicate mic handles
+            if self.wake_stream is not None:
+                return True
+
+            # Audio capture callback
+            def audio_cb(indata, frames, time_info, status):
+                if self.is_recording:
+                    self._push_recording_chunk(indata)
+
+            try:
+                with _sd_lock:
+                    self.stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", callback=audio_cb)
+                    self.stream.start()
+            except Exception as e:
+                logger.error(f"Failed to start mic stream: {e}")
+                self.stream = None
+                self.audio_muter.unmute_all()
+                return False
+            return True
+
+    def _close_stream(self):
+        with _sd_lock:
+            if self.stream:
+                try:
+                    self.stream.stop()
+                    self.stream.close()
+                except Exception:
+                    pass
+                self.stream = None
+
+    def cancel(self):
+        with self._state_lock:
+            if self.is_recording:
+                self.ptt.cancel()
+                self.wake_dictating = False
+                self._pending_wake_stop = None
+                self.level_raw = 0.0
+                self._close_stream()
+                self.audio_muter.unmute_all()
+                while not self.audio_queue.empty():
+                    self.audio_queue.get_nowait()
+                if self.wake_mode:
+                    self.wake_last_activity_t = time.perf_counter()
+                self.play_sound("cancel")
+                logger.info("Recording cancelled by user.")
+            elif self.wake_mode:
+                self.set_wake_mode(False)
 
     def stop_and_paste(self):
-        t_release = time.perf_counter()
-        self.is_transcribing = True
-        self.level_raw = 0.0
-        self._close_stream()
-        self.audio_muter.unmute_all()
-        self.play_sound("stop")
+        with self._state_lock:
+            if self.is_transcribing:
+                return
+            t_release = time.perf_counter()
+            self.wake_dictating = False
+            self._pending_wake_stop = None
+            self.is_transcribing = True
+            self.level_raw = 0.0
+            self._close_stream()
+            self.audio_muter.unmute_all()
+            self.play_sound("stop")
 
-        target = self.last_target_hwnd
-        engine = self.engine
+            target = self.last_target_hwnd
 
         def _worker():
             pasted = False
             text = ""
-
-            if engine == "phonon":
-                t0 = time.perf_counter()
-                final = self.phonon_client.stop_and_wait(timeout=2.0)
-                if final:
-                    text = final
-                    logger.info(f"Phonon streaming finalized in {(time.perf_counter() - t0)*1000:.1f}ms: '{text}'")
-                else:
-                    logger.warning("Phonon streaming returned empty or unavailable. Falling back to Whisper...")
-
-            # If Whisper engine OR if Phonon returned empty / server unavailable:
-            if not text:
+            try:
                 chunks = []
                 while not self.audio_queue.empty():
                     chunks.append(self.audio_queue.get_nowait())
@@ -874,36 +1153,46 @@ class WisprPillApp:
                         t_decode_start = time.perf_counter()
                         try:
                             if self.model is not None:
-                                segments, _ = self.model.transcribe(trimmed, language="en", beam_size=1)
-                                text = " ".join(s.text.strip() for s in segments if s.text).strip()
+                                with self._whisper_lock:
+                                    segments, _ = self.model.transcribe(trimmed, language="en", beam_size=1)
+                                    text = " ".join(s.text.strip() for s in segments if s.text).strip()
                             decode_ms = (time.perf_counter() - t_decode_start) * 1000
                             logger.info(f"Whisper decoded in {decode_ms:.1f}ms: '{text}'")
                         except Exception as err:
                             logger.error(f"Whisper transcribe error: {err}", exc_info=True)
 
-            if text:
-                t_paste_start = time.perf_counter()
-                subprocess.run(["clip"], input=text.encode("utf-16le"), check=True)
-                if target and user32.IsWindow(target):
-                    try:
-                        user32.SetForegroundWindow(target)
-                    except Exception:
-                        pass
-                time.sleep(0.04)
-                # Inject Ctrl + V
-                user32.keybd_event(0x11, 0, 0, 0)
-                user32.keybd_event(0x56, 0, 0, 0)
-                user32.keybd_event(0x56, 0, 0x0002, 0)
-                user32.keybd_event(0x11, 0, 0x0002, 0)
-                pasted = True
-                total_latency_ms = (time.perf_counter() - t_release) * 1000
-                logger.info(f"Pasted in {(time.perf_counter() - t_paste_start)*1000:.1f}ms. Total latency: {total_latency_ms:.1f}ms")
+                if text:
+                    t_paste_start = time.perf_counter()
+                    subprocess.run(
+                        ["clip"],
+                        input=text.encode("utf-16le"),
+                        check=True,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                    )
+                    if target and user32.IsWindow(target):
+                        try:
+                            user32.SetForegroundWindow(target)
+                        except Exception:
+                            pass
+                    time.sleep(0.04)
+                    # Inject Ctrl + V
+                    user32.keybd_event(0x11, 0, 0, 0)
+                    user32.keybd_event(0x56, 0, 0, 0)
+                    user32.keybd_event(0x56, 0, 0x0002, 0)
+                    user32.keybd_event(0x11, 0, 0x0002, 0)
+                    pasted = True
+                    total_latency_ms = (time.perf_counter() - t_release) * 1000
+                    logger.info(f"Pasted in {(time.perf_counter() - t_paste_start)*1000:.1f}ms. Total latency: {total_latency_ms:.1f}ms")
 
-            time.sleep(0.08)
-            if pasted:
-                self.done_t = time.perf_counter()
-            self.live_text = ""
-            self.is_transcribing = False
+                time.sleep(0.08)
+                if pasted:
+                    self.done_t = time.perf_counter()
+                if self.wake_mode:
+                    self.wake_last_activity_t = time.perf_counter()
+            except Exception as err:
+                logger.error(f"Transcription/paste worker error: {err}", exc_info=True)
+            finally:
+                self.is_transcribing = False
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -913,9 +1202,48 @@ class WisprPillApp:
         dt = min(0.05, max(0.001, now - self.last_t))
         self.last_t = now
 
+        if self._pending_win_h_down:
+            self._pending_win_h_down = False
+            self._win_h_down = True
+            self._win_h_press_t = now
+            self._win_h_ptt_started = False
+        if (
+            self._win_h_down
+            and not self._win_h_ptt_started
+            and (now - self._win_h_press_t) >= PttController.HOLD_THRESHOLD
+        ):
+            self._win_h_ptt_started = True
+            self.ptt.on_press()
+        if self._pending_win_h_up:
+            self._pending_win_h_up = False
+            if self._win_h_down:
+                self._win_h_down = False
+                if self._win_h_ptt_started:
+                    self._win_h_ptt_started = False
+                    self.ptt.on_release()
+                elif self.wake_dictating:
+                    self.stop_wake_dictation("stop")
+                else:
+                    self.toggle_wake_mode()
+        if self._pending_wake_detected:
+            self._pending_wake_detected = False
+            self.on_wake_detected()
+        if self._pending_wake_stop is not None:
+            action = self._pending_wake_stop
+            self._pending_wake_stop = None
+            self.stop_wake_dictation(action)
+
+        if (
+            self.wake_mode
+            and not self.is_recording
+            and not self.is_transcribing
+            and is_wake_timed_out(self.wake_last_activity_t, now)
+        ):
+            self.set_wake_mode(False, reason="WAKE TIMEOUT")
+
         in_done = self.done_t is not None and (now - self.done_t) < 0.9
         in_toast = bool(self.toast_msg and (now - self.toast_t < 1.2))
-        active = self.ptt.is_recording or self.is_transcribing or in_done or in_toast
+        active = self.is_recording or self.is_transcribing or in_done or in_toast
 
         # Spring for the expand/collapse (gives that little bounce)
         target = 1.0 if active else 0.0
@@ -934,7 +1262,7 @@ class WisprPillApp:
             self.hover = 0.0
 
         # Mic level (fast attack, slow release)
-        lt = self.level_raw if self.ptt.is_recording else 0.0
+        lt = self.level_raw if self.is_recording else 0.0
         self.level += (lt - self.level) * (1 - math.exp(-(28 if lt > self.level else 7) * dt))
 
         # Colour + glow targets
@@ -948,13 +1276,13 @@ class WisprPillApp:
         elif self.is_transcribing:
             col_t = CYAN
             glow_t, glow_col_t = 0.55, aurora(now * 0.35)
-        elif self.ptt.is_recording:
-            if self.engine == "phonon":
-                col_t = VIOLET if self.live_text else WHITE
-                glow_t, glow_col_t = 0.2 + 0.4 * self.level, VIOLET if self.live_text else (210, 200, 255)
-            else:
-                col_t = WHITE
-                glow_t, glow_col_t = 0.15 + 0.45 * self.level, (210, 200, 255)
+        elif self.is_recording:
+            col_t = WHITE
+            glow_t, glow_col_t = 0.15 + 0.45 * self.level, (210, 200, 255)
+        elif self.wake_mode:
+            pulse = 0.5 + 0.5 * math.sin(now * 2.6)
+            col_t = lerp_color(CYAN, WHITE, max(self.hover * 0.6, pulse * 0.25))
+            glow_t, glow_col_t = 0.14 + 0.14 * pulse, CYAN
         else:
             col_t = lerp_color(IDLE_COL, WHITE, self.hover * 0.8)
             glow_t, glow_col_t = 0.0, self.glow_col
@@ -968,7 +1296,7 @@ class WisprPillApp:
         # Redraw when state changed
         sig = (round(self.expand, 3), round(self.hover, 3), round(self.glow, 3), self.x, self.y,
                tuple(int(v) for v in self.col), tuple(int(v) for v in self.glow_col),
-               tuple(round(h, 1) for h in self.bar_h), self.live_text,
+               tuple(round(h, 1) for h in self.bar_h),
                self.toast_msg if in_toast else "")
         if sig != self.last_sig:
             self.last_sig = sig
@@ -983,7 +1311,7 @@ class WisprPillApp:
         for i in range(n):
             c = (i - (n - 1) / 2) / ((n - 1) / 2)  # -1 .. 1
             env = math.exp(-(c * 1.5) ** 2)
-            if self.ptt.is_recording:
+            if self.is_recording:
                 wob = 0.6 + 0.4 * math.sin(now * 11 + i * 1.3) * math.sin(now * 5.3 + i * 0.7)
                 breathe = 1.6 * env * (0.5 + 0.5 * math.sin(now * 3 + i * 0.4))
                 tgt = BAR_W + breathe + (MAX_BAR_H - BAR_W) * self.level * env * wob
@@ -1007,16 +1335,7 @@ class WisprPillApp:
         hv = self.hover
 
         in_toast = bool(self.toast_msg and (now - self.toast_t < 1.2))
-        has_live_text = bool(self.engine == "phonon" and self.ptt.is_recording and self.live_text)
-
-        if in_toast:
-            target_act_w = 230.0
-        elif has_live_text:
-            # Smooth expansion based on text length
-            est_w = 120.0 + len(self.live_text) * 7.5
-            target_act_w = min(MAX_ACT_W, max(ACT_W, est_w))
-        else:
-            target_act_w = ACT_W
+        target_act_w = 230.0 if in_toast else ACT_W
 
         pw = max(24.0, lerp(IDLE_W, target_act_w, e) + 14 * hv * (1 - e_c))
         ph = max(18.0, lerp(IDLE_H, ACT_H, e) + 3 * hv * (1 - e_c))
@@ -1058,42 +1377,8 @@ class WisprPillApp:
             tx = cx * S - tw / 2
             ty = cy * S - 7 * S
             d.text((tx, ty), self.toast_msg, font=FONT_TOAST, fill=rgb(self.toast_col) + (245,))
-        elif has_live_text and e_c > 0.4:
-            # Phonon Live Streaming: 7 voice bars on left + streaming text preview on right
-            mini_bars = 7
-            mini_spacing = 6.0
-            start_bx = (x0 + 20) * S
-            max_h = (ph - 12) * S
-            for i in range(mini_bars):
-                bx = start_bx + i * (mini_spacing * S)
-                bh = max(BAR_W * S, min(self.bar_h[i] * S, max_h))
-                d.rounded_rectangle((bx - (BAR_W * S) / 2, cy * S - bh / 2, bx + (BAR_W * S) / 2, cy * S + bh / 2),
-                                    radius=(BAR_W * S) / 2, fill=VIOLET + (230,))
-
-            # Format live text with ellipsis if it overflows available space
-            text_x = start_bx + mini_bars * (mini_spacing * S) + 10 * S
-            max_text_w = (x1 - 18) * S - text_x
-
-            display_text = self.live_text
-            while display_text and d.textlength("... " + display_text, font=FONT_LIVE) > max_text_w:
-                parts = display_text.split(" ", 1)
-                if len(parts) > 1:
-                    display_text = parts[1]
-                else:
-                    display_text = display_text[3:]
-            if display_text != self.live_text and display_text:
-                display_text = "... " + display_text
-
-            # Render live text
-            d.text((text_x, cy * S - 9 * S), display_text, font=FONT_LIVE, fill=(255, 255, 255, 240))
-
-            # Pulsing cursor dot
-            cursor_x = text_x + d.textlength(display_text, font=FONT_LIVE) + 5 * S
-            cursor_alpha = int(128 + 127 * math.sin(now * 8))
-            d.ellipse((cursor_x, cy * S - 3 * S, cursor_x + 5 * S, cy * S + 2 * S),
-                      fill=VIOLET + (cursor_alpha,))
         else:
-            # Standard 21 bars (Whisper mode or idle / initial recording state)
+            # Standard 21 bars (Whisper mode or idle / recording state)
             avail = pw / 2 - 15
             max_h = ph - 10
             for i in range(NUM_BARS):
@@ -1127,10 +1412,5 @@ if __name__ == "__main__":
         print("[Whistle Flow] Check your screen/tray, or terminate the existing process before launching a new one.\n")
         sys.exit(0)
 
-    parser = argparse.ArgumentParser(description="Whistle Flow Dictation Pill")
-    parser.add_argument("--engine", choices=["whisper", "phonon"], help="Speech recognition engine (whisper or phonon)")
-    parser.add_argument("--port", type=int, default=None, help="Phonon server port")
-    args, _ = parser.parse_known_args()
-
-    WisprPillApp(engine_override=args.engine, phonon_port=args.port).run()
+    WisprPillApp().run()
 
