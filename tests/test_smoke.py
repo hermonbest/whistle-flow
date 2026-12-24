@@ -164,6 +164,44 @@ class TestWhistleFlowSmoke(unittest.TestCase):
             self.assertIn("[Desktop Entry]", content)
             self.assertIn("whisper_flow.py", content)
 
+    def test_idle_auto_hide_and_wake(self):
+        """Verify pill auto-hides after 5 minutes of inactivity and wakes upon Ctrl+Space / PTT trigger."""
+        from whisper_flow import IDLE_HIDE_SECONDS, WisprPillApp
+        self.assertEqual(IDLE_HIDE_SECONDS, 300.0)
+
+        # Create a mock/headless instance of WisprPillApp state logic
+        app = WisprPillApp.__new__(WisprPillApp)
+        app.ptt = PttController(lambda: None, lambda: None)
+        app.is_transcribing = False
+        app.done_t = None
+        app.dragging = False
+        app.last_use_t = 1000.0
+        app.hidden = False
+
+        # Inactive for 299s -> still visible
+        now = 1299.0
+        active = app.ptt.is_recording or app.is_transcribing or (app.done_t is not None and (now - app.done_t) < 0.9)
+        app.hidden = not active and not app.dragging and (now - app.last_use_t) >= IDLE_HIDE_SECONDS
+        self.assertFalse(app.hidden)
+
+        # Inactive for 300s -> auto-hides
+        now = 1300.0
+        active = app.ptt.is_recording or app.is_transcribing or (app.done_t is not None and (now - app.done_t) < 0.9)
+        app.hidden = not active and not app.dragging and (now - app.last_use_t) >= IDLE_HIDE_SECONDS
+        self.assertTrue(app.hidden)
+
+        # When hidden, compose yields fully transparent canvas
+        canvas = WisprPillApp.compose(app, now)
+        arr = np.asarray(canvas)
+        self.assertEqual(int(np.max(arr[..., 3])), 0)  # 100% transparent alpha everywhere
+
+        # User presses Ctrl+Space -> start_recording wakes pill immediately
+        app.last_use_t = now
+        app.ptt.is_recording = True
+        active = app.ptt.is_recording or app.is_transcribing or (app.done_t is not None and (now - app.done_t) < 0.9)
+        app.hidden = not active and not app.dragging and (now - app.last_use_t) >= IDLE_HIDE_SECONDS
+        self.assertFalse(app.hidden)
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -247,16 +247,22 @@ else:
             self.area.add_controller(motion)
 
             self.win.present()
-            self._apply_input_region()
+            self._apply_input_region(True)
 
-        def _apply_input_region(self):
+        def _apply_input_region(self, clickable: bool = True):
             try:
                 surf = self.win.get_surface()
                 if surf:
-                    rect = self._cairo.RectangleInt(PAD, PAD, self.w - PAD * 2, self.h - PAD * 2)
-                    surf.set_input_region(self._cairo.Region(rect))
+                    if clickable:
+                        rect = self._cairo.RectangleInt(PAD, PAD, self.w - PAD * 2, self.h - PAD * 2)
+                        surf.set_input_region(self._cairo.Region(rect))
+                    else:
+                        surf.set_input_region(self._cairo.Region())
             except Exception:
                 pass
+
+        def set_input_active(self, active: bool = True):
+            self._apply_input_region(active)
 
         @classmethod
         def screen_size(cls):
@@ -583,6 +589,7 @@ SS = 3                       # supersampling factor for anti-aliasing
 PAD = 30                     # room around the pill for shadow / glow / spring overshoot
 IDLE_W, IDLE_H = 70, 26
 ACT_W, ACT_H = 190, 46
+IDLE_HIDE_SECONDS = 300.0    # hide pill after 5 minutes of no use
 WIN_W, WIN_H = ACT_W + PAD * 2, ACT_H + PAD * 2
 
 NUM_BARS = 21
@@ -678,6 +685,8 @@ class WisprPillApp:
         self.glow = 0.0
         self.glow_col = WHITE
         self.last_t = time.perf_counter()
+        self.last_use_t = self.last_t
+        self.hidden = False
         self.last_sig = None
 
         # Mouse state
@@ -789,12 +798,18 @@ class WisprPillApp:
             logger.warning(f"IPC socket setup error: {e}")
 
     def on_press(self, e):
+        if self.hidden:
+            return
+        self.last_use_t = time.perf_counter()
         self.press_xy = (e.x_root, e.y_root)
         self.drag_off = (e.x_root - self.x, e.y_root - self.y)
         self.dragging = True
         self.dragged = False
 
     def on_drag(self, e):
+        if self.hidden:
+            return
+        self.last_use_t = time.perf_counter()
         if abs(e.x_root - self.press_xy[0]) + abs(e.y_root - self.press_xy[1]) > 4:
             self.dragged = True
         if self.dragged:
@@ -802,6 +817,9 @@ class WisprPillApp:
             self.y = e.y_root - self.drag_off[1]
 
     def on_release(self, e):
+        if self.hidden:
+            return
+        self.last_use_t = time.perf_counter()
         self.dragging = False
         if not self.dragged:
             self.ptt.toggle()
@@ -838,6 +856,7 @@ class WisprPillApp:
     def start_recording(self):
         if self.is_transcribing:
             return
+        self.last_use_t = time.perf_counter()
         self.done_t = None
         self.audio_muter.mute_others()
         self.play_sound("start")
@@ -938,6 +957,14 @@ class WisprPillApp:
 
         in_done = self.done_t is not None and (now - self.done_t) < 0.9
         active = self.ptt.is_recording or self.is_transcribing or in_done
+        if active:
+            self.last_use_t = now
+
+        was_hidden = self.hidden
+        self.hidden = not active and not self.dragging and (now - self.last_use_t) >= IDLE_HIDE_SECONDS
+        if self.hidden != was_hidden:
+            if hasattr(self.surface, "set_input_active"):
+                self.surface.set_input_active(not self.hidden)
 
         # Spring for the expand/collapse (gives that little bounce)
         target = 1.0 if active else 0.0
@@ -952,7 +979,7 @@ class WisprPillApp:
         if not IS_WIN and self.dragging and px >= 0 and py >= 0:
             self.on_drag(type("Ev", (), {"x_root": px, "y_root": py})())
         cxs, cys = self.x + WIN_W / 2, self.y + WIN_H / 2
-        inside = abs(px - cxs) < (IDLE_W / 2 + 10) and abs(py - cys) < (IDLE_H / 2 + 8) and not active
+        inside = not self.hidden and abs(px - cxs) < (IDLE_W / 2 + 10) and abs(py - cys) < (IDLE_H / 2 + 8) and not active
         self.hover += ((1.0 if inside else 0.0) - self.hover) * (1 - math.exp(-14 * dt))
         if abs(self.hover) < 1e-3:
             self.hover = 0.0
@@ -983,7 +1010,7 @@ class WisprPillApp:
         self.update_bars(now, dt, in_done)
 
         # Only redraw when something visibly changed
-        sig = (round(self.expand, 3), round(self.hover, 3), round(self.glow, 3), self.x, self.y,
+        sig = (self.hidden, round(self.expand, 3), round(self.hover, 3), round(self.glow, 3), self.x, self.y,
                tuple(int(v) for v in self.col), tuple(int(v) for v in self.glow_col),
                tuple(round(h, 1) for h in self.bar_h))
         if sig != self.last_sig:
@@ -991,7 +1018,7 @@ class WisprPillApp:
             self.surface.update(self.compose(now), self.x, self.y)
             delay = 15
         else:
-            delay = 33
+            delay = 100 if self.hidden else 33
         self.root.after(delay, self.tick)
 
     def update_bars(self, now, dt, in_done):
@@ -1018,6 +1045,8 @@ class WisprPillApp:
     # ------------------------------------------------------------------ rendering
     def compose(self, now):
         W, H, S = WIN_W, WIN_H, SS
+        if self.hidden:
+            return Image.new("RGBA", (W, H), (0, 0, 0, 0))
         e = self.expand
         e_c = clamp(e)
         hv = self.hover

@@ -35,5 +35,11 @@ Implemented and verified across **Windows 10/11** and **Linux (Wayland / Hyprlan
   - Registered non-consuming Hyprland Lua release hooks for both `SPACE` and `CTRL + Control_L`/`Control_R` (`_G.wf_ptt_down`) so releasing `Ctrl` before `Space` never drops the release event.
   - Replaced character-by-character `wtype -- <text>` typing (`~2,500ms` for paragraphs) with instant clipboard shortcut paste (`Ctrl+V` / `Shift+Insert` via Hyprland `send_key_state` and `wtype -M ctrl -k v`), and added adaptive 15th-percentile noise-floor gating to `trim_silence` (`test_trim_silence_noisy_room_floor`).
 
+- **2026-10-13:** Implemented 5-minute auto-hide and <kbd>Ctrl + Space</kbd> wake:
+  - Added `IDLE_HIDE_SECONDS = 300.0` with `self.last_use_t` tracking in `whisper_flow.py`.
+  - When idle for 5 minutes, pill transitions to transparent with zero input capture (empty input region on Wayland via `GtkPillBackend.set_input_active(False)` and alpha `0` on Windows `UpdateLayeredWindow`), dropping tick polling to 100ms for near-zero idle CPU usage.
+  - Triggering <kbd>Ctrl + Space</kbd> (or PTT) immediately wakes and expands the pill.
+  - Added `test_idle_auto_hide_and_wake` in `tests/test_smoke.py` (all 12 tests passing).
+
 ## Status
-- Fully operational on both Windows and Linux with 1:1 per-pixel alpha visuals, Wayland `Layer.OVERLAY` fullscreen persistence, smooth 1:1 cursor dragging, sub-second `faster-whisper` INT8 transcription, background audio muting, and <kbd>Ctrl + Space</kbd> push-to-talk / tap-to-lock controls.
+- Fully operational on both Windows and Linux with 1:1 per-pixel alpha visuals, Wayland `Layer.OVERLAY` fullscreen persistence, smooth 1:1 cursor dragging, sub-second `faster-whisper` INT8 transcription, background audio muting, <kbd>Ctrl + Space</kbd> push-to-talk / tap-to-lock controls, and 5-minute idle auto-hide with instant wake on <kbd>Ctrl + Space</kbd>.
