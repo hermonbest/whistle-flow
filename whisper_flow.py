@@ -1022,14 +1022,17 @@ class MoonshineStreamingEngine:
             self._stream.start()
             return True
 
-    def feed(self, audio_chunk: np.ndarray):
+    def feed(self, audio_chunk: np.ndarray) -> str:
         if audio_chunk is None or len(audio_chunk) == 0:
-            return
+            return ""
         with self._lock:
             if self._stream is None:
-                return
+                return ""
             self._stream.add_audio(audio_chunk.astype(np.float32, copy=False).tolist(), SAMPLE_RATE)
-            self._stream.update_transcription(0)
+            res = self._stream.update_transcription(0)
+            if res and getattr(res, "lines", None):
+                return " ".join(l.text.strip() for l in res.lines if l.text).strip()
+            return ""
 
     def finish_session(self, tail_audio: np.ndarray | None = None) -> str:
         with self._lock:
@@ -1096,16 +1099,24 @@ AURORA = [CYAN, VIOLET, PINK]
 
 SPRING_K, SPRING_C = 260.0, 21.0   # slightly under-damped = a little bounce
 
-try:
-    FONT_LIVE = ImageFont.truetype("segoeui.ttf", 13 * SS)
-    FONT_TOAST = ImageFont.truetype("segoeuib.ttf", 11 * SS)
-except Exception:
-    try:
-        FONT_LIVE = ImageFont.truetype("arial.ttf", 13 * SS)
-        FONT_TOAST = ImageFont.truetype("arialbd.ttf", 11 * SS)
-    except Exception:
-        FONT_LIVE = ImageFont.load_default()
-        FONT_TOAST = ImageFont.load_default()
+def _load_ui_font(size_px: int, bold: bool = False):
+    candidates = (
+        ["segoeuib.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", "/usr/share/fonts/liberation/LiberationSans-Bold.ttf"]
+        if bold
+        else ["segoeui.ttf", "/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/liberation/LiberationSans-Regular.ttf"]
+    )
+    for path in candidates:
+        try:
+            return ImageFont.truetype(path, size_px)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+FONT_LIVE = _load_ui_font(13 * SS, bold=False)
+FONT_LIVE_2X = _load_ui_font(13 * 2, bold=False)
+FONT_TOAST = _load_ui_font(11 * SS, bold=True)
+FONT_TOAST_2X = _load_ui_font(11 * 2, bold=True)
 
 
 def lerp(a, b, t):
@@ -1184,6 +1195,7 @@ class WisprPillApp:
         self.level_raw = 0.0
         self.done_t = None  # perf_counter timestamp of last successful paste
         self.model = None
+        self.live_text = ""
         self.dictation_backend = self.config.get("dictation_backend", "moonshine")
         self.moonshine_engine = MoonshineStreamingEngine() if self.dictation_backend == "moonshine" else None
         self._use_moonshine = False
@@ -1678,7 +1690,9 @@ class WisprPillApp:
                     chunk = audio_all[committed:end_idx]
                     self._stream_committed_samples = end_idx
                 try:
-                    self.moonshine_engine.feed(chunk)
+                    partial = self.moonshine_engine.feed(chunk)
+                    if partial:
+                        self.live_text = partial
                 except Exception as err:
                     logger.warning(f"Moonshine streaming feed error: {err}")
             return
@@ -1744,6 +1758,7 @@ class WisprPillApp:
                 self._last_speech_sample = 0
                 self._stream_committed_samples = 0
                 self._stream_texts.clear()
+            self.live_text = ""
             if self._use_moonshine and self.moonshine_engine is not None:
                 try:
                     self.moonshine_engine.start_session()
@@ -1799,6 +1814,7 @@ class WisprPillApp:
                     self._rec_chunks.clear()
                     self._stream_texts.clear()
                     self._stream_committed_samples = 0
+                self.live_text = ""
                 while not self.audio_queue.empty():
                     self.audio_queue.get_nowait()
                 if self.wake_mode:
@@ -2009,10 +2025,12 @@ class WisprPillApp:
         self.update_bars(now, dt, in_done)
 
         # Only redraw when something visibly changed
+        live_sig = self.live_text if self.is_recording else ""
         sig = (self.hidden, round(self.expand, 3), round(self.hover, 3), round(self.glow, 3), self.x, self.y,
                tuple(int(v) for v in self.col), tuple(int(v) for v in self.glow_col),
                tuple(round(h, 1) for h in self.bar_h),
-               self.toast_msg if in_toast else "")
+               self.toast_msg if in_toast else "",
+               live_sig)
         if sig != self.last_sig:
             self.last_sig = sig
             self.surface.update_bgra(self.compose_bgra(now), self.x, self.y)
@@ -2054,8 +2072,26 @@ class WisprPillApp:
         out[..., 3] = arr[..., 3]
         return out
 
-    def _get_body_layers(self, pw: float, ph: float, border_a: int, toast_msg: str, toast_col):
-        key = (round(pw, 1), round(ph, 1), border_a, toast_msg, toast_col if toast_msg else None)
+    def _fit_live_text(self, text: str, max_px: float, font) -> str:
+        """Keep the newest spoken words visible inside max_px, adding a leading ellipsis if trimmed."""
+        t = (text or "").strip()
+        if not t:
+            return ""
+        probe = ImageDraw.Draw(Image.new("L", (1, 1), 0))
+        if probe.textlength(t, font=font) <= max_px:
+            return t
+        words = t.split()
+        kept = []
+        for w in reversed(words):
+            cand = "… " + " ".join([w] + kept)
+            if probe.textlength(cand, font=font) <= max_px:
+                kept.insert(0, w)
+            else:
+                break
+        return ("… " + " ".join(kept)) if kept else t[-24:]
+
+    def _get_body_layers(self, pw: float, ph: float, border_a: int, toast_msg: str, toast_col, live_msg: str = ""):
+        key = (round(pw, 1), round(ph, 1), border_a, toast_msg, toast_col if toast_msg else None, live_msg)
         cached = self._body_cache.get(key)
         if cached is not None:
             return cached
@@ -2089,16 +2125,17 @@ class WisprPillApp:
                             radius=r * S, fill=BG + (248,),
                             outline=(255, 255, 255, border_a), width=int(1.6 * S))
         if toast_msg:
-            font = FONT_TOAST
-            if S != SS:
-                try:
-                    font = ImageFont.truetype("segoeuib.ttf", 11 * S)
-                except Exception:
-                    font = FONT_TOAST
+            font = FONT_TOAST_2X
             tw = d.textlength(toast_msg, font=font)
             tx = (cx - bx0) * S - tw / 2
             ty = (cy - by0) * S - 7 * S
             d.text((tx, ty), toast_msg, font=font, fill=rgb(toast_col) + (245,))
+        elif live_msg:
+            font = FONT_LIVE_2X
+            shown = self._fit_live_text(live_msg, (pw - 36) * S, font)
+            tx = (x0 - bx0 + 18) * S
+            ty = (cy - by0) * S - 8 * S
+            d.text((tx, ty), shown, font=font, fill=(255, 255, 255, 245))
         small = big.resize((cw, ch), Image.BILINEAR)
         body_crop = self._rgba_to_premul_bgra(small)
 
@@ -2147,7 +2184,13 @@ class WisprPillApp:
         hv = self.hover
 
         in_toast = bool(self.toast_msg and (now - self.toast_t < 1.2))
-        target_act_w = 230.0 if in_toast else ACT_W
+        live_msg = self.live_text if (self.is_recording and self.live_text and not in_toast) else ""
+        if in_toast:
+            target_act_w = 230.0
+        elif live_msg:
+            target_act_w = float(MAX_ACT_W)
+        else:
+            target_act_w = float(ACT_W)
 
         pw = max(24.0, lerp(IDLE_W, target_act_w, e) + 14 * hv * (1 - e_c))
         ph = max(18.0, lerp(IDLE_H, ACT_H, e) + 3 * hv * (1 - e_c))
@@ -2155,7 +2198,7 @@ class WisprPillApp:
         border_a = int(lerp(120, 235, e_c) + 25 * hv)
 
         shadow_bgra, body_bgra, inv_ba, combined_bgra = self._get_body_layers(
-            pw, ph, border_a, self.toast_msg if in_toast else "", self.toast_col
+            pw, ph, border_a, self.toast_msg if in_toast else "", self.toast_col, live_msg
         )
         out = self._frame_bgra
 
@@ -2177,7 +2220,7 @@ class WisprPillApp:
         else:
             np.copyto(out, combined_bgra)
 
-        if not in_toast:
+        if not in_toast and not live_msg:
             cx, cy = W / 2, H / 2
             avail = pw / 2 - 15
             max_h = ph - 10
