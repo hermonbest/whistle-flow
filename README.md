@@ -17,15 +17,17 @@ Speak into any application on your machine and have your words transcribed and p
 - **Always On Top, Never Steals Focus:**
   - **Windows:** Uses `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` with periodic `HWND_TOPMOST` enforcement.
   - **Linux (Wayland / Hyprland):** Runs directly on the compositor's `wlr-layer-shell` **`OVERLAY` layer** with `KeyboardMode.NONE` — floating above fullscreen apps without ever being tiled or pulling keyboard focus away from your editor, terminal, or browser.
-- **Push-To-Talk & Tap-To-Lock (<kbd>Ctrl</kbd> + <kbd>Space</kbd>):**
+- **Push-To-Talk, Tap-To-Lock & Wake Mode:**
   - **Hold** <kbd>Ctrl</kbd> + <kbd>Space</kbd> ($> 300\text{ms}$) to talk; release to transcribe and paste immediately.
   - **Quick Tap** <kbd>Ctrl</kbd> + <kbd>Space</kbd> ($< 300\text{ms}$) to lock into hands-free dictation mode; tap <kbd>Ctrl</kbd> + <kbd>Space</kbd> again to finish.
+  - **Wake Mode (Windows <kbd>Win</kbd> + <kbd>H</kbd>):** Tap <kbd>Win</kbd> + <kbd>H</kbd> and say *"start dictating"* (uses Cactus Whistle 16.9 MB for wake detection), or hold <kbd>Win</kbd> + <kbd>H</kbd> to push-to-talk.
+- **60+ FPS Cached BGRA Renderer & 5-Minute Auto-Hide:** Pre-allocated numpy compositing with cached pill/glow masks, lazy STT loading, pause-chunk streaming transcription, and transparent idle auto-hide after 5 minutes.
 - **1:1 Smooth Cursor Dragging:** Reposition the pill anywhere on screen. On Windows it tracks global Win32 `GetCursorPos`; on Wayland/Hyprland it queries global compositor cursor coordinates (`cursorpos` in `~0.04 ms`) to eliminate surface-relative feedback jitter.
 - **Automatic Background Audio Muting:** Automatically mutes background music and media streams (Spotify, YouTube, Discord, browsers) while recording via `pycaw` (Windows) or `pactl` (Linux PulseAudio/PipeWire), restoring volume the instant recording stops or is cancelled.
-- **Hardware INT8 Vector Acceleration:** Uses AVX-512 VNNI / AVX2 integer instructions via `faster-whisper` (`tiny.en`, `int8`) to decode 15 seconds of speech in **`~500 ms`** on standard laptop CPUs.
-- **Dynamic RMS Silence Trimming:** Energy-based silence gating trims leading and trailing dead air before inference to prevent Whisper hallucinations and keep latency ultra-low.
+- **Hardware INT8 Vector Acceleration:** Uses AVX-512 VNNI / AVX2 integer instructions via `faster-whisper` (`tiny.en`, `int8`) to decode speech in **`~500 ms`** on standard laptop CPUs.
+- **Dynamic RMS Silence Trimming:** Adaptive energy-based silence gating trims leading and trailing dead air before inference to prevent Whisper hallucinations and keep latency ultra-low.
 - **Spring-Damper Physics & 21-Bar Aurora Waveform:** Smoothly expands from a compact idle pill ($70 \times 26\text{px}$) to an active dictation bar ($190 \times 46\text{px}$) with a 21-bar multi-harmonic waveform and processing aurora sweep.
-- **Subtle Tactile Audio Cues:** Soft, low-volume exponential-decay tactile clicks synthesized in memory via `sounddevice`.
+- **Subtle Tactile Audio Cues:** Soft, low-volume exponential-decay tactile clicks synthesized in memory (`winsound` on Windows).
 - **100% Offline & Private:** Voice audio never leaves your RAM.
 
 ---
@@ -37,9 +39,9 @@ Speak into any application on your machine and have your words transcribed and p
 | **Overlay Window** | Win32 `UpdateLayeredWindow` (`LayeredSurface`) | GTK4 + `Gtk4LayerShell` (`Layer.OVERLAY`) + Cairo (`GtkPillBackend`) |
 | **Fullscreen Z-Order** | `SetWindowPos(..., HWND_TOPMOST, SWP_NOACTIVATE)` | Wayland `zwlr_layer_shell_v1` `Layer.OVERLAY` + `KeyboardMode.NONE` |
 | **1:1 Drag Tracking** | Win32 `GetCursorPos` | Hyprland UNIX socket `cursorpos` (`0.04ms`) with surface fallback |
-| **Global Hotkeys** | `keyboard` low-level hook (<kbd>Ctrl+Space</kbd>, <kbd>F8</kbd>, <kbd>Esc</kbd>) | `AF_UNIX` datagram IPC (`whistle_flow.sock`) + auto Hyprland `bind`/`bindr` |
+| **Global Hotkeys** | `keyboard` hook (<kbd>Ctrl+Space</kbd>, <kbd>F8</kbd>, <kbd>Esc</kbd>) + low-level <kbd>Win+H</kbd> wake hook | `AF_UNIX` datagram IPC (`whistle_flow.sock`) + auto Hyprland `bind`/`bindr` |
 | **Background Audio Mute** | `pycaw` (`ISimpleAudioVolume` per session) | `pactl` (`list sink-inputs` / `set-sink-input-mute` per stream) |
-| **Clipboard & Auto-Paste** | `clip` + Win32 `keybd_event` (<kbd>Ctrl+V</kbd>) | `wl-copy` / `xclip` / `xsel` + `wtype` / `hyprctl sendshortcut` / `xdotool` |
+| **Clipboard & Auto-Paste** | Fast Win32 clipboard API (`clip` fallback) + `keybd_event` (<kbd>Ctrl+V</kbd>) | `wl-copy` / `xclip` / `xsel` + `wtype` / `hyprctl send_key_state` / `xdotool` |
 | **Single-Instance Lock** | Named Win32 Mutex (`WhistleFlowSingleInstanceMutex`) | `fcntl.flock` on `$XDG_RUNTIME_DIR/whistle_flow.lock` |
 | **Boot Autostart** | `HKCU\...\Run` Registry + `shell:startup` VBS | XDG Desktop Entry (`~/.config/autostart/whistle-flow.desktop`) |
 
@@ -174,9 +176,10 @@ This automatically locates `pythonw.exe`, updates `run_pill.vbs` with your exact
 | :--- | :--- | :--- |
 | **Push-To-Talk** | Hold <kbd>Ctrl</kbd> + <kbd>Space</kbd> ($> 300\text{ms}$) | Speak while holding; release to immediately transcribe and paste |
 | **Hands-Free Lock** | Tap <kbd>Ctrl</kbd> + <kbd>Space</kbd> ($< 300\text{ms}$) | Quick tap locks recording on; tap <kbd>Ctrl</kbd> + <kbd>Space</kbd> again to finish and paste |
+| **Wake Mode (Windows)** | <kbd>Win</kbd> + <kbd>H</kbd> | Tap to toggle always-listening wake mode (*"start dictating"*); hold to push-to-talk |
 | **Fallback Toggle** | <kbd>F8</kbd> | Toggle hands-free recording on or off |
 | **Click / Reposition** | Left-Click / Drag Pill | Click pill to toggle recording; drag anywhere on screen to reposition |
-| **Cancel Recording** | <kbd>Esc</kbd> | Discard current recording immediately without pasting |
+| **Cancel Recording** | <kbd>Esc</kbd> | Discard current recording immediately without pasting (or exit wake mode if idle) |
 | **Exit Application** | Right-Click on Pill | Cleanly shut down the floating pill |
 
 ---
@@ -230,6 +233,7 @@ The 9-test verification suite covers:
 ├── LICENSE               # MIT License
 ├── README.md             # Project documentation & cross-platform user guide
 ├── SPEC.md               # Technical architecture & subsystem specification
+├── config.json           # Persistent engine configuration
 ├── install_startup.bat   # 1-click Windows startup installer launcher
 ├── requirements.txt      # Cross-platform Python dependencies with OS markers
 ├── run_pill.vbs          # Windowless Windows Script Host background launcher

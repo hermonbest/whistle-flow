@@ -177,6 +177,8 @@ class TestWhistleFlowSmoke(unittest.TestCase):
         app.dragging = False
         app.last_use_t = 1000.0
         app.hidden = False
+        app.toast_msg = ""
+        app.toast_t = 0.0
 
         # Inactive for 299s -> still visible
         now = 1299.0
@@ -201,6 +203,38 @@ class TestWhistleFlowSmoke(unittest.TestCase):
         active = app.ptt.is_recording or app.is_transcribing or (app.done_t is not None and (now - app.done_t) < 0.9)
         app.hidden = not active and not app.dragging and (now - app.last_use_t) >= IDLE_HIDE_SECONDS
         self.assertFalse(app.hidden)
+
+    def test_config_management(self):
+        """Verify config load and save correctly handles engine selection."""
+        from whisper_flow import load_config, save_config
+        cfg = load_config()
+        self.assertIn("engine", cfg)
+        orig_engine = cfg["engine"]
+        try:
+            cfg["engine"] = "phonon"
+            save_config(cfg)
+            loaded = load_config()
+            self.assertEqual(loaded["engine"], "phonon")
+        finally:
+            cfg["engine"] = orig_engine
+            save_config(cfg)
+
+    def test_live_text_rendering(self):
+        """Verify PIL renders live text preview and font metrics without error."""
+        from PIL import Image, ImageDraw, ImageFont
+        W, H, S = 400, 106, 3
+        img = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        try:
+            font = ImageFont.truetype("segoeui.ttf", 13 * S)
+        except OSError:
+            font = ImageFont.load_default()
+        text = "Testing live stream transcription preview."
+        w = d.textlength(text, font=font)
+        self.assertGreater(w, 0)
+        d.text((100, 50), text, font=font, fill=(255, 255, 255, 240))
+        resized = img.resize((W, H), Image.LANCZOS)
+        self.assertEqual(resized.size, (W, H))
 
 if __name__ == "__main__":
     unittest.main()

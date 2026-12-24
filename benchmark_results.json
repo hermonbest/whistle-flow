@@ -1,0 +1,90 @@
+{
+  "cpu": "Intel64 Family 6 Model 140 Stepping 1, GenuineIntel",
+  "torch_threads": 4,
+  "results": [
+    {
+      "engine": "faster-whisper (tiny.en INT8)",
+      "load_s": 0.354,
+      "rss_delta_mb": 79.8,
+      "rss_total_mb": 439.0,
+      "silence_1s_ms": 430.0,
+      "short_3s_ms": 449.4,
+      "samples": [
+        {
+          "sample_id": "en_us-1671__row_000110",
+          "duration_s": 10.02,
+          "latency_ms": 893.8,
+          "rtf": 0.0892,
+          "wer": 0.0476,
+          "cer": 0.0152,
+          "hypothesis": "Congress began funding the Obsinity Initiative in fiscal 2005 and specified that the FBI must devote 10 agents to adult pornography."
+        },
+        {
+          "sample_id": "en_us-1852__row_000300",
+          "duration_s": 25.68,
+          "latency_ms": 1031.1,
+          "rtf": 0.0402,
+          "wer": 0.2857,
+          "cer": 0.19,
+          "hypothesis": "Upper beat use of blogs can empower students to become more analytical and critical through actively responding to internet materials. Students can define their positions in the context of others, writing as well outline with their perspectives on particular issues, pre-rocked, and two thousand in detail."
+        }
+      ]
+    },
+    {
+      "engine": "cohere-transcribe-2.0-nano (float32, clean)",
+      "load_s": 2.851,
+      "rss_delta_mb": 1765.0,
+      "rss_total_mb": 2157.9,
+      "silence_1s_ms": 417.7,
+      "short_3s_ms": 831.8,
+      "samples": [
+        {
+          "sample_id": "en_us-1671__row_000110",
+          "duration_s": 10.02,
+          "latency_ms": 1958.4,
+          "rtf": 0.1954,
+          "wer": 0.0,
+          "cer": 0.0,
+          "hypothesis": "Congress began funding the Obscenity Initiative in fiscal 2005 and specified that the FBI must devote 10 agents to adult pornography."
+        },
+        {
+          "sample_id": "en_us-1852__row_000300",
+          "duration_s": 25.68,
+          "latency_ms": 4189.6,
+          "rtf": 0.1631,
+          "wer": 0.119,
+          "cer": 0.0645,
+          "hypothesis": "Appropriate use of blogs can empower students to become more analytical and critical. Through actively responding to internet materials, students can define their positions in the context of others. Writing as well outline with their perspectives on particular issues. Oroctive 2002"
+        }
+      ]
+    },
+    {
+      "engine": "cohere-transcribe-2.0-nano (int8-dyn, clean)",
+      "load_s": 9.731,
+      "rss_delta_mb": 1926.1,
+      "rss_total_mb": 4100.4,
+      "silence_1s_ms": 270.7,
+      "short_3s_ms": 501.3,
+      "samples": [
+        {
+          "sample_id": "en_us-1671__row_000110",
+          "duration_s": 10.02,
+          "latency_ms": 1418.3,
+          "rtf": 0.1415,
+          "wer": 0.0,
+          "cer": 0.0,
+          "hypothesis": "Congress began funding the Obscenity Initiative in fiscal 2005 and specified that the FBI must devote 10 agents to adult pornography."
+        },
+        {
+          "sample_id": "en_us-1852__row_000300",
+          "duration_s": 25.68,
+          "latency_ms": 2471.8,
+          "rtf": 0.0963,
+          "wer": 0.119,
+          "cer": 0.0645,
+          "hypothesis": "Appropriate use of blogs can empower students to become more analytical and critical. Through actively responding to internet materials, students can define their positions in the context of others. Writing as well outline with their perspectives on particular issues. Oroctive 2002"
+        }
+      ]
+    }
+  ]
+}
