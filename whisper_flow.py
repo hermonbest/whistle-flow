@@ -7,7 +7,7 @@ import io
 IS_WIN = sys.platform == "win32"
 _RUNTIME_DIR_STR = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
 
-if not IS_WIN and __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] in ("--press", "--release", "--toggle", "--cancel"):
+if not IS_WIN and __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] in ("--press", "--release", "--toggle", "--cancel", "--wake"):
     try:
         socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).sendto(
             sys.argv[1].lstrip("-").encode("utf-8"), f"{_RUNTIME_DIR_STR}/whistle_flow.sock"
@@ -1172,22 +1172,26 @@ class WisprPillApp:
             self.track_focus()
         self.tick()
 
+        hotkey = "Win + H" if IS_WIN else "Ctrl + Space"
         print("\n" + "=" * 62)
         print("  [WHISTLE FLOW DICTATION PILL IS RUNNING]")
         print("  * Wake Engine   : Cactus Whistle (16.9 MB)")
         print("  * Dictate Engine: Faster-Whisper (tiny.en INT8)")
-        print("  * Dictate       : Hold [Win + H] to talk, release to paste")
-        print("  * Wake Mode     : Tap [Win + H], then say 'start dictating'")
+        print(f"  * Dictate       : Hold [{hotkey}] to talk, release to paste")
+        print(f"  * Wake Mode     : Tap [{hotkey}], then say 'start dictating'")
         print("  * Screen Pill   : Floating pill is active at the bottom of your screen")
         print("=" * 62 + "\n", flush=True)
         play_click("start")
 
     # ------------------------------------------------------------------ input
     def handle_ipc_command(self, cmd: str):
+        logger.info(f"IPC command received: {cmd}")
         if cmd == "press":
-            self.ptt.on_press()
+            self._request_win_h_down()
         elif cmd == "release":
-            self.ptt.on_release()
+            self._request_win_h_up()
+        elif cmd == "wake":
+            self.toggle_wake_mode()
         elif cmd == "toggle":
             self.ptt.toggle()
         elif cmd == "cancel":
@@ -1779,6 +1783,8 @@ class WisprPillApp:
                     self.ptt.on_release()
                 elif self.wake_dictating:
                     self.stop_wake_dictation("stop")
+                elif self.ptt.is_recording:
+                    self.ptt.toggle()
                 else:
                     self.toggle_wake_mode()
         if self._pending_wake_detected:

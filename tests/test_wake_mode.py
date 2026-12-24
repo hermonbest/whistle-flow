@@ -137,6 +137,27 @@ class TestWakeModeSlices(unittest.TestCase):
         text = engine.transcribe(np.zeros(16000, dtype=np.float32), language="en")
         self.assertEqual(text, "")
 
+    def test_ipc_wake_and_ptt_routing(self):
+        """Verify Linux IPC routes press/release to wake-or-PTT state and --wake toggles wake mode."""
+        app = whisper_flow.WisprPillApp.__new__(whisper_flow.WisprPillApp)
+        calls = []
+        app._request_win_h_down = lambda: calls.append("wake_or_ptt_down")
+        app._request_win_h_up = lambda: calls.append("wake_or_ptt_up")
+        app.toggle_wake_mode = lambda: calls.append("toggle_wake")
+        app.ptt = whisper_flow.PttController(lambda: calls.append("ptt_start"), lambda: calls.append("ptt_stop"))
+        app.cancel = lambda: calls.append("cancel")
+
+        app.handle_ipc_command("press")
+        app.handle_ipc_command("release")
+        app.handle_ipc_command("wake")
+        app.handle_ipc_command("toggle")
+        app.handle_ipc_command("cancel")
+
+        self.assertEqual(
+            calls,
+            ["wake_or_ptt_down", "wake_or_ptt_up", "toggle_wake", "ptt_start", "cancel"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,26 +1,14 @@
-# Vertical-Slice Implementation Plan
+# Vertical-Slice Plan: Linux Wake Mode (`Ctrl + Space` + Cactus Whistle + Faster-Whisper)
 
-- [x] **Slice 1: Cohere Default Engine & PTT State Guard**
-  - Update `config.json` and `load_config()` default `engine` to `"cohere"`.
-  - Fix `PttController` / `start_recording()` so `is_recording` cannot get stuck `True` when `is_transcribing` is active.
-  - Add unit tests in `tests/test_smoke.py` (testing `load_config` default and `PttController` guard without mutating real `config.json`).
-
-- [x] **Slice 2: Low-Level `Win + H` Hook & Wake Mode Toggle**
-  - Implement `WinHotKeyHook` (`WH_KEYBOARD_LL` via `ctypes`) to intercept and suppress `Win + H`.
-  - Add `toggle_wake_mode()` / `set_wake_mode(enabled)` on `WisprPillApp` (and clean hook shutdown in `on_close`).
-  - Unit test `WinHotKeyHook` key-matching/suppression logic and wake mode toggle state.
-
-- [x] **Slice 3: Continuous Audio Ring Buffer & `faster-whisper` Wake Detector**
-  - Add `contains_wake_phrase()` and `AudioRingBuffer` helpers.
-  - Add continuous `sd.InputStream` management when wake mode is ON, with echo-guard cooldown and RMS speech gating before running `self.model` (`tiny.en`).
-  - Unit test wake phrase normalization/matching and ring buffer / RMS gating.
-
-- [x] **Slice 4: Post-Wake Dictation, Live Silence Endpointer & Auto-Paste**
-  - Implement `SilenceEndpointer` (speech onset detection, 1.5s silence hangover, 8s no-speech timeout).
-  - Wire wake phrase detection -> `start_recording(wake_triggered=True)` -> live endpointing -> `stop_and_paste()` using `CohereTranscribeEngine` -> return to wake listening.
-  - Unit test `SilenceEndpointer` transitions and post-wake flow.
-
-- [x] **Slice 5: 1-Minute Inactivity Timeout & Subtle Pill UI Indicator**
-  - Add 60-second inactivity check in `WisprPillApp.tick()` (or timer) that auto-disables wake mode, closes stream, plays `"cancel"`, and shows `"WAKE MODE OFF"`.
-  - Add subtle breathing teal/cyan idle glow when wake mode is active and `"LISTENING..."` toast on enable.
-  - Unit test 60s inactivity expiration and UI signature/state updates.
+- [x] **Slice 1 — Install & verify `cactus-compute` on Linux**
+  - Install `cactus-compute` into `.venv`.
+  - Verify `CactusWhistleEngine.transcribe` passes `test_cactus_whistle_engine_smoke` on Linux.
+- [x] **Slice 2 — Unify `Ctrl + Space` tap-to-wake / hold-to-PTT + `--wake` IPC**
+  - Add `--wake` to early CLI IPC dispatch and `handle_ipc_command("wake")`.
+  - On Linux (`not IS_WIN`), route `press`/`release` IPC through the same hold-to-PTT / tap-to-toggle-wake logic (`_pending_ptt_wake_down` / `_pending_ptt_wake_up`) while keeping Windows `Win + H` unchanged.
+  - Keep `F8` as direct hands-free recording toggle and `Esc` as cancel / exit wake mode.
+  - Update startup banner to display the active OS shortcut (`Ctrl + Space` on Linux, `Win + H` on Windows).
+- [x] **Slice 3 — Tests, verification & git commit**
+  - Add unit test covering `--wake` IPC routing and `Ctrl + Space` tap-to-wake / hold-to-PTT behavior on Linux.
+  - Run full `py_compile` + `unittest discover -s tests -v`.
+  - Commit verified changes on `feat/linux-wake-mode` and update `docs/active_context.md`.

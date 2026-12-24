@@ -41,6 +41,10 @@ Implemented and verified across **Windows 10/11** and **Linux (Wayland / Hyprlan
   - Added `test_idle_auto_hide_and_wake` in `tests/test_smoke.py`.
 - **2026-10-16:** Integrated Fermion Research **Phonon-2** dual engine, live WebSocket streaming preview, <kbd>F9</kbd> engine switch, and persistent `config.json`.
 - **2026-10-17:** Added Windows <kbd>Win + H</kbd> wake mode (`Cactus Whistle` + `faster-whisper`), terminal startup banner, dual-stream logging, 60+ FPS cached BGRA pill renderer, lazy STT loading, and streaming pause-chunk transcription (`tests/test_wake_mode.py`).
+- **2026-12-24:** Enabled full Linux wake mode on `feat/linux-wake-mode`:
+  - Installed `cactus-compute 4.4.1` (`whistle.cact` 16.9 MB + `cactus_runtime-4.2.2` Linux `x86_64`) in `.venv` and verified `test_cactus_whistle_engine_smoke` passes.
+  - Added `--wake` early CLI IPC dispatch and routed Linux `Ctrl + Space` `press`/`release` through the unified hold-to-PTT / tap-to-wake state machine (`F8` remains direct hands-free toggle).
+  - Updated startup banner to display `Ctrl + Space` on Linux and `Win + H` on Windows, and added boundary logging + `test_ipc_wake_and_ptt_routing` (25/25 passing, 2 Windows-only skipped).
 
 ## Status
-- Fully operational on both Windows and Linux with 1:1 per-pixel alpha visuals, 60+ FPS cached BGRA rendering, Wayland `Layer.OVERLAY` fullscreen persistence, smooth 1:1 cursor dragging, streaming `faster-whisper` INT8 transcription, background audio muting, <kbd>Ctrl + Space</kbd> PTT/tap-to-lock, <kbd>Win + H</kbd> wake mode on Windows, and 5-minute idle auto-hide with instant wake.
+- Fully operational on both Windows and Linux with Cactus Whistle wake detection (`"start dictating"`), streaming `faster-whisper` INT8 dictation, 60+ FPS cached BGRA rendering, Wayland `Layer.OVERLAY` fullscreen persistence, smooth 1:1 cursor dragging, background audio muting, and 5-minute idle auto-hide.
