@@ -1363,19 +1363,25 @@ class WisprPillApp:
                 py = sys.executable
                 script = Path(__file__).resolve()
                 lua_cmd = (
-                    "if not _G.wf_binds_registered then "
-                    "_G.wf_binds_registered = true; _G.wf_ptt_down = false; "
+                    "_G.wf_ptt_down = false; "
                     f'local p = function() _G.wf_ptt_down = true; hl.exec_cmd("{py} -S {script} --press") end; '
                     f'local r = function() if _G.wf_ptt_down then _G.wf_ptt_down = false; hl.exec_cmd("{py} -S {script} --release") end end; '
                     'hl.unbind("CTRL + SPACE"); '
+                    'hl.unbind("SPACE"); '
+                    'hl.unbind("Control_L"); '
+                    'hl.unbind("Control_R"); '
+                    'hl.unbind("CTRL + Control_L"); '
+                    'hl.unbind("CTRL + Control_R"); '
                     'hl.bind("CTRL + SPACE", p, { description = "Whistle Flow (push-to-talk)" }); '
                     'hl.bind("CTRL + SPACE", r, { description = "Whistle Flow stop (push-to-talk)", release = true }); '
                     'hl.bind("SPACE", r, { release = true, non_consuming = true }); '
+                    'hl.bind("Control_L", r, { release = true, non_consuming = true }); '
+                    'hl.bind("Control_R", r, { release = true, non_consuming = true }); '
                     'hl.bind("CTRL + Control_L", r, { release = true, non_consuming = true }); '
                     'hl.bind("CTRL + Control_R", r, { release = true, non_consuming = true }); '
                     'hl.unbind("F8"); '
                     f'o.bind("F8", "Whistle Flow toggle", "{py} -S {script} --toggle"); '
-                    "end"
+                    '_G.wf_binds_registered = true'
                 )
                 res = subprocess.run(["hyprctl", "eval", lua_cmd], capture_output=True, text=True)
                 if res.returncode != 0 or "ok" not in (res.stdout or "").lower():
