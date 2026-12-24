@@ -700,22 +700,42 @@ def paste_text(text: str, target: int = 0):
         user32.keybd_event(0x11, 0, 0x0002, 0)
     else:
         data = text.encode("utf-8")
-        for clip_cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "-b", "-i"]):
-            if shutil.which(clip_cmd[0]):
-                subprocess.run(clip_cmd, input=data, check=False, timeout=1.0)
-                break
         if shutil.which("wl-copy"):
-            subprocess.run(["wl-copy", "--primary"], input=data, check=False, timeout=1.0)
-        time.sleep(0.02)
+            p1 = subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE)
+            p2 = subprocess.Popen(["wl-copy", "--primary"], stdin=subprocess.PIPE)
+            for p in (p1, p2):
+                try:
+                    p.communicate(input=data, timeout=0.8)
+                except Exception:
+                    p.kill()
+        else:
+            for clip_cmd in (["xclip", "-selection", "clipboard"], ["xsel", "-b", "-i"]):
+                if shutil.which(clip_cmd[0]):
+                    subprocess.run(clip_cmd, input=data, check=False, timeout=0.8)
+                    break
+        time.sleep(0.01)
+        lua_paste = (
+            "local w = hl.get_active_window(); local term = false; "
+            "if w and w.tags then for _, t in ipairs(w.tags) do "
+            'if t:gsub("%*$", "") == "terminal" then term = true break end end end; '
+            'local m = term and "SHIFT" or "CTRL"; local k = term and "Insert" or "V"; '
+            'hl.dispatch(hl.dsp.send_key_state({ mods = m, key = k, state = "down" })); '
+            'hl.timer(function() hl.dispatch(hl.dsp.send_key_state({ mods = m, key = k, state = "up" })) end, { timeout = 40, type = "oneshot" })'
+        )
+        sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+        if sig:
+            hypr_sock = f"{_RUNTIME_DIR_STR}/hypr/{sig}/.socket.sock"
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.3)
+                    s.connect(hypr_sock)
+                    s.sendall(f"eval {lua_paste}".encode("utf-8"))
+                    reply = s.recv(128).decode("utf-8", errors="ignore")
+                    if "ok" in reply.lower():
+                        return
+            except Exception:
+                pass
         if shutil.which("hyprctl"):
-            lua_paste = (
-                "local w = hl.get_active_window(); local term = false; "
-                "if w and w.tags then for _, t in ipairs(w.tags) do "
-                'if t:gsub("%*$", "") == "terminal" then term = true break end end end; '
-                'local m = term and "SHIFT" or "CTRL"; local k = term and "Insert" or "V"; '
-                'hl.dispatch(hl.dsp.send_key_state({ mods = m, key = k, state = "down" })); '
-                'hl.timer(function() hl.dispatch(hl.dsp.send_key_state({ mods = m, key = k, state = "up" })) end, { timeout = 40, type = "oneshot" })'
-            )
             res = subprocess.run(["hyprctl", "eval", lua_paste], capture_output=True, text=True)
             if res.returncode == 0 and "ok" in (res.stdout or "").lower():
                 return
@@ -1679,11 +1699,13 @@ class WisprPillApp:
         """Overlaps inference with live speech (Moonshine 200ms stream or Whisper pause-chunks)."""
         if self._use_moonshine and self.moonshine_engine is not None:
             while not self._stream_stop_event.is_set() and self.is_recording:
-                self._stream_stop_event.wait(0.08)
+                self._stream_stop_event.wait(0.05)
+                if self._stream_stop_event.is_set() or not self.is_recording:
+                    break
                 with self._rec_lock:
                     total = self._rec_total_samples
                     committed = self._stream_committed_samples
-                    if total - committed < int(SAMPLE_RATE * 0.20):
+                    if total - committed < int(SAMPLE_RATE * 0.12):
                         continue
                     audio_all = np.concatenate(self._rec_chunks) if self._rec_chunks else np.empty(0, dtype=np.float32)
                     end_idx = len(audio_all)
@@ -1845,8 +1867,10 @@ class WisprPillApp:
             pasted = False
             text = ""
             try:
+                t_join0 = time.perf_counter()
                 if stream_thread is not None and stream_thread.is_alive():
                     stream_thread.join(timeout=1.5)
+                join_ms = (time.perf_counter() - t_join0) * 1000
 
                 with self._rec_lock:
                     chunks = list(self._rec_chunks)
@@ -1902,7 +1926,9 @@ class WisprPillApp:
                     paste_text(text, target)
                     pasted = True
                     total_latency_ms = (time.perf_counter() - t_release) * 1000
-                    logger.info(f"Pasted in {(time.perf_counter() - t_paste_start)*1000:.1f}ms. Total latency: {total_latency_ms:.1f}ms")
+                    logger.info(
+                        f"Stage timings: join={join_ms:.1f}ms | paste={(time.perf_counter() - t_paste_start)*1000:.1f}ms | total={total_latency_ms:.1f}ms"
+                    )
 
                 if pasted:
                     self.done_t = time.perf_counter()
