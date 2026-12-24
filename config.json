@@ -1,3 +1,4 @@
 {
-  "engine": "whisper"
+  "engine": "whisper",
+  "dictation_backend": "moonshine"
 }

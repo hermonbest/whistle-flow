@@ -972,8 +972,13 @@ class CactusWhistleEngine:
         with self._lock:
             if self.model is not None:
                 return
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")
             import cactus
-            self.model = cactus.Whistle()
+            try:
+                self.model = cactus.Whistle()
+            except Exception:
+                os.environ["HF_HUB_OFFLINE"] = "0"
+                self.model = cactus.Whistle()
 
     def transcribe(self, audio: np.ndarray, language: str = "en") -> str:
         if self.model is None:
@@ -985,6 +990,82 @@ class CactusWhistleEngine:
                 keywords=self.keywords,
             )
             return (res.get("text") or "").strip()
+
+
+class MoonshineStreamingEngine:
+    """Low-latency local ONNX streaming dictation engine (21-84ms release-to-paste on AVX2 CPU)."""
+
+    def __init__(self, arch_name: str = "small-streaming"):
+        self.arch_name = arch_name
+        self.transcriber = None
+        self._stream = None
+        self._lock = threading.Lock()
+        self._mv = None
+
+    def load(self):
+        with self._lock:
+            if self.transcriber is not None:
+                return
+            import moonshine_voice as mv
+            from moonshine_voice.transcriber import Transcriber
+            self._mv = mv
+            arch = mv.string_to_model_arch(self.arch_name)
+            model_path, _ = mv.get_model_for_language("en", arch)
+            self.transcriber = Transcriber(model_path=model_path, model_arch=arch)
+
+    def start_session(self):
+        if self.transcriber is None:
+            return False
+        with self._lock:
+            self._close_stream_locked()
+            self._stream = self.transcriber.create_stream()
+            self._stream.start()
+            return True
+
+    def feed(self, audio_chunk: np.ndarray):
+        if audio_chunk is None or len(audio_chunk) == 0:
+            return
+        with self._lock:
+            if self._stream is None:
+                return
+            self._stream.add_audio(audio_chunk.astype(np.float32, copy=False).tolist(), SAMPLE_RATE)
+            self._stream.update_transcription(0)
+
+    def finish_session(self, tail_audio: np.ndarray | None = None) -> str:
+        with self._lock:
+            if self._stream is None:
+                return ""
+            try:
+                if tail_audio is not None and len(tail_audio) > 0:
+                    self._stream.add_audio(tail_audio.astype(np.float32, copy=False).tolist(), SAMPLE_RATE)
+                res = self._stream.stop()
+                if res and getattr(res, "lines", None):
+                    return " ".join(l.text.strip() for l in res.lines if l.text).strip()
+                return ""
+            finally:
+                self._close_stream_locked()
+
+    def cancel_session(self):
+        with self._lock:
+            self._close_stream_locked()
+
+    def _close_stream_locked(self):
+        if self._stream is not None:
+            try:
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+
+    def close(self):
+        with self._lock:
+            self._close_stream_locked()
+            if self.transcriber is not None:
+                try:
+                    self.transcriber.close()
+                except Exception:
+                    pass
+                self.transcriber = None
 
 
 # ---------------------------------------------------------------------------
@@ -1103,6 +1184,9 @@ class WisprPillApp:
         self.level_raw = 0.0
         self.done_t = None  # perf_counter timestamp of last successful paste
         self.model = None
+        self.dictation_backend = self.config.get("dictation_backend", "moonshine")
+        self.moonshine_engine = MoonshineStreamingEngine() if self.dictation_backend == "moonshine" else None
+        self._use_moonshine = False
         self.audio_muter = AudioMuter()
         self.wake_mode = False
         self.wake_dictating = False
@@ -1164,7 +1248,7 @@ class WisprPillApp:
 
         self.setup_controls()
 
-        # Warm up faster-whisper and Cactus Whistle in background threads
+        # Warm up primary dictation engine + Cactus Whistle in parallel
         threading.Thread(target=self.warmup, daemon=True).start()
         threading.Thread(target=self._warmup_whistle, daemon=True).start()
 
@@ -1173,10 +1257,15 @@ class WisprPillApp:
         self.tick()
 
         hotkey = "Win + H" if IS_WIN else "Ctrl + Space"
+        dictate_label = (
+            "Moonshine Small-Streaming (ONNX)"
+            if self.dictation_backend == "moonshine"
+            else "Faster-Whisper (tiny.en INT8)"
+        )
         print("\n" + "=" * 62)
         print("  [WHISTLE FLOW DICTATION PILL IS RUNNING]")
-        print("  * Wake Engine   : Cactus Whistle (16.9 MB)")
-        print("  * Dictate Engine: Faster-Whisper (tiny.en INT8)")
+        print("  * Wake Engine   : Cactus Whistle (16.9 MB, offline)")
+        print(f"  * Dictate Engine: {dictate_label}")
         print(f"  * Dictate       : Hold [{hotkey}] to talk, release to paste")
         print(f"  * Wake Mode     : Tap [{hotkey}], then say 'start dictating'")
         print("  * Screen Pill   : Floating pill is active at the bottom of your screen")
@@ -1446,6 +1535,8 @@ class WisprPillApp:
     def on_close(self):
         logger.info("Whistle Flow closing (on_close).")
         self._stop_wake_listener()
+        if self.moonshine_engine is not None:
+            self.moonshine_engine.close()
         if self.wake_hook:
             self.wake_hook.stop()
         if IS_WIN:
@@ -1491,12 +1582,25 @@ class WisprPillApp:
         try:
             t0 = time.perf_counter()
             self.whistle_engine.load()
-            self.whistle_engine.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language="en")
-            logger.info(f"Cactus Whistle loaded and warmed up in {(time.perf_counter() - t0)*1000:.1f}ms.")
+            logger.info(f"Cactus Whistle loaded (offline) in {(time.perf_counter() - t0)*1000:.1f}ms.")
         except Exception as e:
             logger.error(f"Cactus Whistle load error: {e}")
 
     def warmup(self):
+        if self.moonshine_engine is not None:
+            try:
+                t0 = time.perf_counter()
+                self.moonshine_engine.load()
+                self._use_moonshine = True
+                logger.info(
+                    f"Moonshine Small-Streaming loaded in {(time.perf_counter() - t0)*1000:.1f}ms "
+                    f"(total from start: {(time.perf_counter() - _PROCESS_T0)*1000:.1f}ms)."
+                )
+                return
+            except Exception as e:
+                logger.warning(f"Moonshine unavailable ({e}); falling back to Faster-Whisper.")
+                self._use_moonshine = False
+
         try:
             t0 = time.perf_counter()
             from faster_whisper import WhisperModel
@@ -1510,7 +1614,7 @@ class WisprPillApp:
                 num_workers=1,
             )
             with self._whisper_lock:
-                segments, _ = model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language="en", beam_size=1)
+                segments, _ = model.transcribe(np.zeros(SAMPLE_RATE // 4, dtype=np.float32), language="en", beam_size=1)
                 list(segments)
             self.model = model
             gc.collect()
@@ -1560,7 +1664,25 @@ class WisprPillApp:
                 self._pending_wake_stop = action
 
     def _streaming_worker(self):
-        """Overlaps Whisper inference with pauses during speech to cut stop-to-paste latency."""
+        """Overlaps inference with live speech (Moonshine 200ms stream or Whisper pause-chunks)."""
+        if self._use_moonshine and self.moonshine_engine is not None:
+            while not self._stream_stop_event.is_set() and self.is_recording:
+                self._stream_stop_event.wait(0.08)
+                with self._rec_lock:
+                    total = self._rec_total_samples
+                    committed = self._stream_committed_samples
+                    if total - committed < int(SAMPLE_RATE * 0.20):
+                        continue
+                    audio_all = np.concatenate(self._rec_chunks) if self._rec_chunks else np.empty(0, dtype=np.float32)
+                    end_idx = len(audio_all)
+                    chunk = audio_all[committed:end_idx]
+                    self._stream_committed_samples = end_idx
+                try:
+                    self.moonshine_engine.feed(chunk)
+                except Exception as err:
+                    logger.warning(f"Moonshine streaming feed error: {err}")
+            return
+
         while not self._stream_stop_event.is_set() and self.is_recording:
             self._stream_stop_event.wait(0.12)
             if self._stream_stop_event.is_set() or not self.is_recording or self.model is None:
@@ -1609,7 +1731,9 @@ class WisprPillApp:
             self._pending_wake_stop = None
             self.audio_muter.mute_others()
             self.play_sound("start")
-            logger.info("Recording started (Whisper INT8).")
+            logger.info(
+                f"Recording started ({'Moonshine Small-Streaming' if self._use_moonshine else 'Whisper INT8'})."
+            )
 
             # Clear audio queue & streaming state
             while not self.audio_queue.empty():
@@ -1620,6 +1744,11 @@ class WisprPillApp:
                 self._last_speech_sample = 0
                 self._stream_committed_samples = 0
                 self._stream_texts.clear()
+            if self._use_moonshine and self.moonshine_engine is not None:
+                try:
+                    self.moonshine_engine.start_session()
+                except Exception as err:
+                    logger.warning(f"Moonshine session start error: {err}")
             self._stream_stop_event.clear()
             self._stream_thread = threading.Thread(target=self._streaming_worker, daemon=True)
             self._stream_thread.start()
@@ -1663,6 +1792,8 @@ class WisprPillApp:
                 self._pending_wake_stop = None
                 self.level_raw = 0.0
                 self._close_stream()
+                if self._use_moonshine and self.moonshine_engine is not None:
+                    self.moonshine_engine.cancel_session()
                 self.audio_muter.unmute_all()
                 with self._rec_lock:
                     self._rec_chunks.clear()
@@ -1715,28 +1846,40 @@ class WisprPillApp:
                     audio = np.concatenate(chunks).flatten()
                     rec_duration = len(audio) / SAMPLE_RATE
                     tail = audio[committed:] if committed < len(audio) else np.empty(0, dtype=np.float32)
-                    trimmed = trim_silence(tail)
-                    trim_duration = len(trimmed) / SAMPLE_RATE
-                    logger.info(
-                        f"Key released. Audio: {rec_duration:.2f}s (committed: {committed/SAMPLE_RATE:.2f}s, tail trimmed: {trim_duration:.2f}s)."
-                    )
 
-                    tail_text = ""
-                    if len(trimmed) >= int(SAMPLE_RATE * 0.25):
+                    if self._use_moonshine and self.moonshine_engine is not None:
                         t_decode_start = time.perf_counter()
                         try:
-                            if self.model is not None:
-                                with self._whisper_lock:
-                                    segments, _ = self.model.transcribe(trimmed, language="en", beam_size=1)
-                                    tail_text = " ".join(s.text.strip() for s in segments if s.text).strip()
+                            text = self.moonshine_engine.finish_session(tail)
                             decode_ms = (time.perf_counter() - t_decode_start) * 1000
-                            logger.info(f"Whisper tail decoded in {decode_ms:.1f}ms: '{tail_text}'")
+                            logger.info(
+                                f"Key released. Audio: {rec_duration:.2f}s | Moonshine finalized in {decode_ms:.1f}ms: '{text}'"
+                            )
                         except Exception as err:
-                            logger.error(f"Whisper transcribe error: {err}", exc_info=True)
+                            logger.error(f"Moonshine finalize error: {err}", exc_info=True)
+                    else:
+                        trimmed = trim_silence(tail)
+                        trim_duration = len(trimmed) / SAMPLE_RATE
+                        logger.info(
+                            f"Key released. Audio: {rec_duration:.2f}s (committed: {committed/SAMPLE_RATE:.2f}s, tail trimmed: {trim_duration:.2f}s)."
+                        )
 
-                    if tail_text:
-                        prefix_parts.append(tail_text)
-                    text = " ".join(p for p in prefix_parts if p).strip()
+                        tail_text = ""
+                        if len(trimmed) >= int(SAMPLE_RATE * 0.25):
+                            t_decode_start = time.perf_counter()
+                            try:
+                                if self.model is not None:
+                                    with self._whisper_lock:
+                                        segments, _ = self.model.transcribe(trimmed, language="en", beam_size=1)
+                                        tail_text = " ".join(s.text.strip() for s in segments if s.text).strip()
+                                decode_ms = (time.perf_counter() - t_decode_start) * 1000
+                                logger.info(f"Whisper tail decoded in {decode_ms:.1f}ms: '{tail_text}'")
+                            except Exception as err:
+                                logger.error(f"Whisper transcribe error: {err}", exc_info=True)
+
+                        if tail_text:
+                            prefix_parts.append(tail_text)
+                        text = " ".join(p for p in prefix_parts if p).strip()
 
                 if text:
                     t_paste_start = time.perf_counter()

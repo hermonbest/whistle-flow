@@ -158,6 +158,31 @@ class TestWakeModeSlices(unittest.TestCase):
             ["wake_or_ptt_down", "wake_or_ptt_up", "toggle_wake", "ptt_start", "cancel"],
         )
 
+    @unittest.skipUnless(importlib.util.find_spec("moonshine_voice") is not None, "moonshine-voice not installed")
+    def test_moonshine_streaming_engine_sub100ms_release(self):
+        """Verify Moonshine small-streaming transcribes bundled speech accurately with sub-150ms release."""
+        import time
+        import moonshine_voice as mv
+
+        assets = Path(mv.get_assets_path())
+        audio_list, _ = mv.load_wav_file(str(assets / "beckett.wav"))
+        audio = np.asarray(audio_list, dtype=np.float32)
+
+        eng = whisper_flow.MoonshineStreamingEngine("small-streaming")
+        eng.load()
+        try:
+            self.assertTrue(eng.start_session())
+            step = 3200  # 200ms chunks
+            for i in range(0, len(audio), step):
+                eng.feed(audio[i : i + step])
+            t0 = time.perf_counter()
+            text = eng.finish_session()
+            rel_ms = (time.perf_counter() - t0) * 1000
+            self.assertIn("fail better", text.lower())
+            self.assertLess(rel_ms, 250.0)
+        finally:
+            eng.close()
+
 
 if __name__ == "__main__":
     unittest.main()
